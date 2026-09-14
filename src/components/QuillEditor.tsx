@@ -1,5 +1,5 @@
 // src/components/QuillEditor.tsx
-import React, { useEffect, useRef, useMemo, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useMemo, useState } from "react";
 import ReactQuill from "react-quill";
 import "react-quill/dist/quill.snow.css";
 import MediaManagerModal from "./media/MediaManagerModal";
@@ -196,6 +196,17 @@ const QuillEditor: React.FC<QuillEditorProps> = ({
     quill.setSelection(range.index + markup.length, 0);
   };
 
+  // ReactQuill regenerates its editing area when modules change. Keep the
+  // toolbar stable, but dispatch to the latest handlers (and current props).
+  const toolbarActions = useRef({
+    floatImage, addCaption, generateAltText, generateAllAltText,
+  });
+  useLayoutEffect(() => {
+    toolbarActions.current = {
+      floatImage, addCaption, generateAltText, generateAllAltText,
+    };
+  });
+
   const modules = useMemo(
     () => ({
       toolbar: {
@@ -220,18 +231,18 @@ const QuillEditor: React.FC<QuillEditorProps> = ({
         ],
         handlers: {
           image: () => setShowMedia(true),
-          floatLeft: () => floatImage("left"),
-          floatCenter: () => floatImage("center"),
-          floatRight: () => floatImage("right"),
-          floatFull: () => floatImage("full"),
-          caption: () => addCaption(),
-          altText: () => generateAltText(),
-          bulkAlt: () => generateAllAltText(),
+          floatLeft: () => toolbarActions.current.floatImage("left"),
+          floatCenter: () => toolbarActions.current.floatImage("center"),
+          floatRight: () => toolbarActions.current.floatImage("right"),
+          floatFull: () => toolbarActions.current.floatImage("full"),
+          caption: () => toolbarActions.current.addCaption(),
+          altText: () => toolbarActions.current.generateAltText(),
+          bulkAlt: () => toolbarActions.current.generateAllAltText(),
           ocr: () => alert("OCR feature coming soon."),
         },
       },
     }),
-    [value]
+    []
   );
 
   const QuillComponent = ReactQuill as unknown as React.ComponentType<any>;
