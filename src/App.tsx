@@ -24,6 +24,7 @@ import LoginPage from "./pages/LoginPage";
 import PendingApprovalPage from "./pages/PendingApprovalPage";
 
 // Members & Admin pages
+import ConnectPilot from "./pages/ConnectPilot";
 import MembersPage from "./pages/MembersPage";
 import ProfilePage from "./pages/ProfilePage";
 import DirectoryPage from "./pages/DirectoryPage";
@@ -97,6 +98,14 @@ const App: React.FC = () => {
                   element={
                     <ProtectedRoute requiredRole="member">
                       <MembersPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/members/connect"
+                  element={
+                    <ProtectedRoute requiredRole="member">
+                      <ConnectPilot />
                     </ProtectedRoute>
                   }
                 />
