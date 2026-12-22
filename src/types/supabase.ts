@@ -14,6 +14,12 @@ export type Database = {
   };
   public: {
     Tables: {
+      rc_pilot_access: {
+        Row: { user_id: string; enabled: boolean; access_role: string; assigned_at: string };
+        Insert: never;
+        Update: never;
+        Relationships: [];
+      };
       blog_posts: {
         Row: {
           author: string | null;
