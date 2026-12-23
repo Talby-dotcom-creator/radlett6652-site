@@ -56,29 +56,168 @@ export function PilotLink() {
   ) : null;
 }
 
+
+type View = "Dashboard" | "Reports" | "Tools";
+type Counts = { total: number; groups: Record<string, number>; complete: boolean };
+type EventRow = { id: string; title: string; event_date: string; location: string | null };
+type Events = { total: number; rows: EventRow[] };
+type Result<T> = { value?: T; error?: boolean };
+const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
+const ink = "#14213d";
+const headings = ["Dashboard", "Reports", "Tools"] as const;
+
+function groupRows(values: (string | null)[], total: number): Counts {
+  const groups: Record<string, number> = Object.create(null);
+  for (const raw of values) {
+    const label = (raw || "Other").trim().toLowerCase().replace(/_/g, " ") || "other";
+    groups[label] = (groups[label] || 0) + 1;
+  }
+  return { total, groups, complete: values.length === total };
+}
+
+async function accountStats(): Promise<Counts> {
+  const { data, count, error } = await supabase.from("member_profiles").select("status", { count: "exact" }).limit(1000);
+  if (error || count == null) throw Error("Accounts unavailable");
+  return groupRows((data || []).map(row => row.status), count);
+}
+async function documentStats(): Promise<Counts> {
+  const { data, count, error } = await supabase.from("lodge_documents").select("category", { count: "exact" }).limit(1000);
+  if (error || count == null) throw Error("Documents unavailable");
+  return groupRows((data || []).map(row => row.category), count);
+}
+async function upcomingEvents(): Promise<Events> {
+  const start = new Date();
+  const end = new Date(start.getTime() + 90 * 86400000);
+  const { data, count, error } = await supabase.from("events")
+    .select("id,title,event_date,location", { count: "exact" })
+    .gte("event_date", start.toISOString()).lte("event_date", end.toISOString())
+    .order("event_date", { ascending: true }).limit(50);
+  if (error || count == null) throw Error("Events unavailable");
+  return { total: count, rows: data || [] };
+}
+
+const dateLabel = (date: string) => new Intl.DateTimeFormat("en-GB", {
+  weekday: "short", day: "numeric", month: "short", year: "numeric",
+  timeZone: "Europe/London"
+}).format(new Date(date));
+
+type Tool = { label: string; description: string; route?: string; url?: string; note?: string };
+const tools: Tool[] = [
+  { label: "Table plan & dining", description: "Seating plans, guest replies and catering lists.", url: "https://radlett-table-plan.netlify.app/", note: "Separate sign-in" },
+  { label: "Website administration", description: "News, events, content and website settings.", route: "/admin" },
+  { label: "Member directory", description: "Website directory and published member details.", route: "/members/directory" },
+  { label: "Account approvals", description: "Review and manage website access requests.", route: "/admin/approvals" },
+  { label: "Documents & summonses", description: "Upload and manage Lodge documents.", route: "/admin/documents" },
+  { label: "Meeting minutes", description: "Manage archived meeting minutes.", route: "/admin/minutes" },
+  { label: "Lodge calendar", description: "Open the website events calendar.", route: "/events" },
+  { label: "My profile", description: "Review your website account details.", route: "/members/profile" },
+  { label: "Lodge membership register", description: "Membership history, ranks, offices and anniversaries." },
+  { label: "Treasurer", description: "Subscriptions, cashbook and financial reports." },
+  { label: "Lodge of Instruction", description: "Attendance, ceremony practice and weekly records." },
+  { label: "Correspondence & forms", description: "Email groups, questionnaires and document templates." },
+  { label: "Candidate tracker", description: "Track enquiries and candidate progression." },
+  { label: "Officer succession", description: "Manage appointments and handover." },
+];
+function ToolCard({ item }: { item: Tool }) {
+  const body = <><div className="flex items-start justify-between gap-2"><h3 className="font-semibold text-slate-900">{item.label}</h3><span className="text-xs whitespace-nowrap text-slate-500">{item.route ? "Open ↗" : item.url ? "Open ↗" : "Planned"}</span></div><p className="text-sm mt-2 text-slate-600">{item.description}</p>{item.note && <p className="mt-2 text-xs text-amber-800">{item.note}</p>}</>;
+  const classes = "block rounded-lg border border-slate-200 p-4 min-h-[112px] " + (item.route || item.url ? "bg-white hover:border-amber-500 hover:shadow-sm focus-visible:ring-2 focus-visible:ring-amber-500" : "bg-slate-50");
+  return item.route ? <Link className={classes} to={item.route}>{body}</Link> : item.url ? <a className={classes} href={item.url} target="_blank" rel="noopener noreferrer">{body}</a> : <div className={classes}>{body}</div>;
+}
+function Metric({label, value, hint}: {label:string; value:number|string; hint:string}) {
+  return <div className={panel}><p className="text-sm font-medium text-slate-600">{label}</p><p className="mt-2 text-3xl font-semibold text-slate-900">{value}</p><p className="mt-2 text-xs text-slate-500">{hint}</p></div>;
+}
+const show = <T extends {total:number}>(result:Result<T>) => result.error ? "Unavailable" : result.value?.total ?? "…";
+function GroupReport({ title, data }: { title: string; data: Result<Counts> }) {
+  return <section className={panel}><h2 className="text-lg font-semibold">{title}</h2>
+    {data.error ? <p className="mt-4 text-amber-800">Data could not be loaded.</p> : !data.value ? <p className="mt-4">Loading…</p> : !data.value.complete ? <p className="mt-4">The full dataset exceeds the current report limit. Total: {data.value.total}.</p> : data.value.total === 0 ? <p className="mt-4 text-slate-500">No records available.</p> : <div className="space-y-4 mt-5">
+      {Object.entries(data.value.groups).sort((a,b) => b[1] - a[1]).map(([label,n]) => <div key={label}><div className="flex justify-between text-sm capitalize"><span>{label}</span><strong>{n}</strong></div><div className="h-2 mt-2 rounded-full bg-slate-100 overflow-hidden"><div className="h-full rounded-full" style={{ width: (100*n/data.value!.total)+"%", background: ink }} /></div></div>)}
+    </div>}
+  </section>;
+}
+
+function Dashboard() {
+  const [view,setView] = useState<View>("Dashboard");
+  const [accounts,setAccounts] = useState<Result<Counts>>({});
+  const [documents,setDocuments] = useState<Result<Counts>>({});
+  const [events,setEvents] = useState<Result<Events>>({});
+  const [refresh,setRefresh] = useState(0);
+  const [search,setSearch] = useState("");
+  const [updated,setUpdated] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    setAccounts({}); setDocuments({}); setEvents({}); setUpdated(null);
+    const load = async () => {
+      await Promise.all([
+        accountStats().then(value => { if(active) setAccounts({value}); }, () => { if(active) setAccounts({error:true}); }),
+        documentStats().then(value => { if(active) setDocuments({value}); }, () => { if(active) setDocuments({error:true}); }),
+        upcomingEvents().then(value => { if(active) setEvents({value}); }, () => { if(active) setEvents({error:true}); }),
+      ]);
+      if (active) setUpdated(new Intl.DateTimeFormat("en-GB", { hour:"2-digit",minute:"2-digit",timeZone:"Europe/London" }).format(new Date()));
+    };
+    void load();
+    return () => { active = false; };
+  }, [refresh]);
+  const selectedTools = tools.filter(t => (t.label+" "+t.description).toLowerCase().includes(search.trim().toLowerCase()));
+  const hasError = accounts.error || documents.error || events.error;
+  function downloadSummary() {
+    const rows = [["Report","Count"],["Website accounts",accounts.value?.total ?? "Unavailable"],["Lodge documents",documents.value?.total ?? "Unavailable"],["Events in next 90 days",events.value?.total ?? "Unavailable"]];
+    const blob = new Blob([rows.map(row => row.join(",")).join("\r\n")], {type:"text/csv;charset=utf-8"});
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a"); link.href=url; link.download="radlett-connect-summary.csv"; link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url),1000);
+  }
+  return <section className="min-h-screen bg-slate-50 pt-32 pb-12 px-4 lg:px-7">
+    <div className="max-w-[1440px] mx-auto">
+      <header className="rounded-xl text-white px-6 py-6 lg:px-8 flex flex-wrap justify-between gap-4 items-center" style={{background:ink}}>
+        <div><p className="text-xs uppercase tracking-widest text-amber-300">Radlett Lodge No. 6652</p><h1 className="text-3xl lg:text-4xl font-semibold mt-1">Radlett Connect</h1><p className="text-slate-200 mt-1">One Lodge. One Platform.</p></div>
+        <div className="flex items-center flex-wrap gap-3"><span className="text-sm text-amber-200">Administrator · Pilot</span><Link className="rounded-md border border-slate-500 px-4 py-2 text-sm hover:bg-slate-700" to="/members">Members’ Area</Link></div>
+      </header>
+      <div className="mt-5 grid lg:grid-cols-[210px_minmax(0,1fr)] gap-5 items-start">
+        <aside className={panel + " !p-3"}>
+          <nav aria-label="Radlett Connect navigation" className="flex lg:flex-col flex-wrap gap-1">{headings.map(name => <button key={name} aria-current={view===name?"page":undefined} onClick={()=>setView(name)} className={"rounded-md text-left px-4 py-3 text-sm font-medium "+(view===name?"text-white bg-slate-800":"text-slate-700 hover:bg-slate-100")}>{name}</button>)}
+            <Link className="rounded-md px-4 py-3 text-sm hover:bg-slate-100" to="/members/directory">Member directory</Link>
+            <Link className="rounded-md px-4 py-3 text-sm hover:bg-slate-100" to="/events">Events</Link>
+            <Link className="rounded-md px-4 py-3 text-sm hover:bg-slate-100" to="/members">Documents</Link>
+          </nav>
+        </aside>
+        <div className="min-w-0 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-2xl font-semibold text-slate-900">{view}</h2><div className="flex items-center gap-3"><span className="text-xs text-slate-500" role="status">{updated ? "Updated "+updated : "Loading website data…"}</span><button className="rounded-md border bg-white px-3 py-2 text-sm" onClick={()=>setRefresh(n=>n+1)}>Refresh</button></div></div>
+          {hasError && <p role="alert" className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm text-amber-900">Some website data could not be loaded. Refresh to retry.</p>}
+          {view==="Dashboard" && <>
+            <div className="grid sm:grid-cols-3 gap-4">
+              <Metric label="Website accounts" value={show(accounts)} hint="Account records, including pending and inactive"/>
+              <Metric label="Lodge documents" value={show(documents)} hint="Records in the existing website"/>
+              <Metric label="Upcoming events" value={show(events)} hint="Next 90 days"/>
+            </div>
+            <div className="grid xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] gap-5">
+              <section className={panel}><div className="flex items-center justify-between gap-2"><h2 className="text-lg font-semibold">Upcoming calendar</h2><Link to="/events" className="text-sm underline">Full calendar</Link></div>
+                {events.error ? <p className="mt-5 text-amber-800">Calendar unavailable.</p> : !events.value ? <p className="mt-5">Loading calendar…</p> : !events.value.rows.length ? <p className="mt-5 text-slate-500">No upcoming events recorded on the website within 90 days.</p> : <ul className="mt-3 divide-y divide-slate-100">{events.value.rows.map(event => <li key={event.id} className="py-3 flex flex-wrap justify-between gap-2"><div><p className="font-medium">{event.title}</p><p className="text-sm text-slate-500">{event.location || ""}</p></div><time dateTime={event.event_date} className="text-sm text-slate-600">{dateLabel(event.event_date)}</time></li>)}</ul>}
+                {events.value && events.value.total > events.value.rows.length && <p className="text-xs mt-3">Showing first {events.value.rows.length} events.</p>}
+              </section>
+              <section className={panel}><h2 className="text-lg font-semibold">Quick actions</h2><div className="mt-4 grid gap-2"><a className="rounded-md bg-amber-200 px-4 py-3 font-semibold text-slate-900 hover:bg-amber-300" href="https://radlett-table-plan.netlify.app/" target="_blank" rel="noopener noreferrer">Open table planner ↗</a><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/documents">Manage documents</Link><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/approvals">Review account approvals</Link><button className="rounded-md border px-4 py-3 text-left" onClick={()=>setView("Reports")}>View reports</button></div></section>
+            </div>
+            <section className={panel}><div className="flex items-center justify-between gap-2 mb-4"><h2 className="text-lg font-semibold">Lodge tools</h2><button onClick={()=>setView("Tools")} className="underline text-sm">All tools</button></div><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{tools.slice(0,6).map(item=><ToolCard key={item.label} item={item}/>)}</div></section>
+          </>}
+          {view==="Reports" && <>
+            <div className="flex flex-wrap justify-between items-center gap-3"><p className="text-sm text-slate-600">Read-only reports from the existing website records.</p><button className="bg-slate-800 text-white px-4 py-2 rounded-md text-sm" onClick={downloadSummary} disabled={!updated}>Export summary CSV</button></div>
+            <div className="grid md:grid-cols-2 gap-4"><GroupReport title="Website account status" data={accounts}/><GroupReport title="Document categories" data={documents}/></div>
+            <section className={panel}><h2 className="text-lg font-semibold">Membership and attendance reports</h2><p className="mt-2 text-sm text-slate-600">Awaiting the verified Lodge membership register and attendance history. Rank, age, anniversaries, progression and attendance will use those records. Website accounts are reported separately.</p></section>
+            <section className={panel}><h2 className="text-lg font-semibold">Financial reports</h2><p className="mt-2 text-sm text-slate-600">Awaiting the Treasurer system connection. No balances or subscription figures are estimated.</p></section>
+          </>}
+          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=><ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
+          <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
+        </div>
+      </div>
+    </div>
+  </section>;
+}
+
 export default function ConnectPilot() {
   const state = usePilot();
-  return (
-    <section className="max-w-3xl mx-auto px-6 py-12">
-      <Link className="underline" to="/members">Members’ Area</Link>
-      <h1 className="text-3xl text-primary-700 font-semibold mt-6">Radlett Connect</h1>
-      <p className="mt-2 mb-6">One Lodge. One Platform.</p>
-      {state === "allowed" ? (
-        <div className="bg-white rounded-lg shadow-soft p-6">
-          <h2 className="text-xl font-semibold">Administrator pilot</h2>
-          <p className="my-4" role="status">Your Lodge administrator login has been verified.</p>
-          <p>The private demonstration uses fictional records. It opens separately with its own ChatGPT access check.</p>
-          <a className="inline-block my-4 rounded-lg bg-primary-700 text-white px-5 py-3"
-            href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/"
-            target="_blank" rel="noopener noreferrer">Open private demonstration</a>
-          <p><a className="underline" href="https://radlett-table-plan.netlify.app/"
-            target="_blank" rel="noopener noreferrer">Table Plan Generator (separate sign-in)</a></p>
-        </div>
-      ) : (
-        <p role="status">{state === "checking" ? "Checking your administrator access…" :
-          state === "unavailable" ? "Access could not be verified. Refresh to retry." :
-          "This account does not have access to the administrator pilot."}</p>
-      )}
-    </section>
-  );
+  if (state === "allowed") return <Dashboard/>;
+  return <section className="max-w-3xl mx-auto px-6 pt-36 pb-12">
+    <Link className="underline" to="/members">Members’ Area</Link>
+    <h1 className="text-3xl font-semibold mt-6">Radlett Connect</h1>
+    <p className="mt-4" role="status">{state === "checking" ? "Checking your administrator access…" : state === "unavailable" ? "Access could not be verified. Refresh to retry." : "This account does not have access to the administrator pilot."}</p>
+  </section>;
 }
