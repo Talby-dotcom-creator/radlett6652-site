@@ -59,7 +59,7 @@ export function PilotLink() {
 }
 
 
-type View = "Dashboard" | "Membership" | "Reports" | "Tools";
+type View = "Dashboard" | "Membership" | "Dining" | "Reports" | "Tools";
 type RegisterMember = { id: string; full_name: string; masonic_rank: string | null; lodge_office: string | null; membership_status: string };
 type Counts = { total: number; groups: Record<string, number>; complete: boolean };
 type EventRow = { id: string; title: string; event_date: string; location: string | null };
@@ -67,7 +67,7 @@ type Events = { total: number; rows: EventRow[] };
 type Result<T> = { value?: T; error?: boolean };
 const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
 const ink = "#14213d";
-const headings = ["Dashboard", "Membership", "Reports", "Tools"] as const;
+const headings = ["Dashboard", "Membership", "Dining", "Reports", "Tools"] as const;
 
 function groupRows(values: (string | null)[], total: number): Counts {
   const groups: Record<string, number> = Object.create(null);
@@ -191,6 +191,56 @@ function MembershipRegister({data}: {data: Result<RegisterMember[]>}) {
   </>;
 }
 
+type DiningEvent = {source_event_id:string;event_name:string;event_date:string|null;guest_records:number;seat_assignments:number;configuration_count:number;active_invitations:number;reply_records:number};
+type DiningSummary = {as_of:string;events:DiningEvent[];active_member_records:number;guest_records:number;seat_assignments:number};
+const plannerUrl = "https://radlett-table-plan.netlify.app/";
+const diningEndpoint = "https://mfxuiwhfhsxcbupyeehl.supabase.co/functions/v1/rc-connect-dining";
+async function loadDining(signal:AbortSignal):Promise<DiningSummary> {
+  const {data,error} = await supabase.auth.getSession();
+  if (error || !data.session) throw Error("Sign in required");
+  const response=await fetch(diningEndpoint,{headers:{Authorization:"Bearer "+data.session.access_token},signal,cache:"no-store",redirect:"error"});
+  if (!response.ok) throw Error("Dining data unavailable");
+  const result:DiningSummary=await response.json();
+  if (!Array.isArray(result.events) || !result.as_of) throw Error("Dining data unavailable");
+  return result;
+}
+function Dining({refresh}:{refresh:number}) {
+  const [summary,setSummary]=useState<Result<DiningSummary>>({});
+  const [query,setQuery]=useState("");
+  const [filter,setFilter]=useState("All");
+  useEffect(()=>{
+    const controller=new AbortController();
+    let active=true;
+    setSummary({});
+    void loadDining(controller.signal).then(value=>{if(active)setSummary({value});},()=>{if(active)setSummary({error:true});});
+    return ()=>{active=false;controller.abort();};
+  },[refresh]);
+  const data=summary.value;
+  const dateParts = new Intl.DateTimeFormat("en-GB",{year:"numeric",month:"2-digit",day:"2-digit",timeZone:"Europe/London"}).formatToParts(new Date());
+  const today=["year","month","day"].map(part=>dateParts.find(p=>p.type===part)?.value).join("-");
+  const rows=(data?.events||[]).filter(row=>(filter==="All" || (filter==="With attendees" && row.guest_records>0) || (filter==="Upcoming" && row.event_date!==null && row.event_date>=today) || (filter==="Undated" && row.event_date===null)) && row.event_name.toLowerCase().includes(query.trim().toLowerCase()));
+  const num=(value:number|undefined)=>summary.error?"Unavailable":value??"…";
+  return <>
+    <section className={panel}><div className="flex flex-wrap items-start justify-between gap-4"><div><h2 className="text-lg font-semibold">Table plan & festive board</h2><p className="mt-1 text-sm text-slate-600">Live read-only overview from the existing Table Plan Generator. The planner remains the source of record.</p></div><a className="rounded-md bg-amber-200 px-4 py-3 text-sm font-semibold text-slate-900 hover:bg-amber-300" href={plannerUrl} target="_blank" rel="noopener noreferrer">Open Table Plan Generator ↗</a></div><p className="mt-3 text-xs text-slate-500">Seating, invitations, guest replies, menus and attendance editing remain in the existing planner, which may ask for its own sign-in.</p></section>
+    <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-3">
+      <Metric label="Saved events" value={num(data?.events.length)} hint="Includes drafts and trial layouts"/>
+      <Metric label="Planner member records" value={num(data?.active_member_records)} hint="Active planner entries, not the Lodge register"/>
+      <Metric label="Guest records" value={num(data?.guest_records)} hint="Across saved events; not unique people"/>
+      <Metric label="Seat assignments" value={num(data?.seat_assignments)} hint="Saved allocations; not attendance totals"/>
+    </div>
+    <section className={panel}>
+      <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">Saved events</h2><p role="status" className="text-xs text-slate-500">{data?"Live data checked "+new Intl.DateTimeFormat("en-GB",{dateStyle:"medium",timeStyle:"short",timeZone:"Europe/London"}).format(new Date(data.as_of)):summary.error?"Connection unavailable":"Loading planner records…"}</p></div>
+      <div className="mt-4 flex flex-wrap gap-3"><label className="flex-1 min-w-[190px] text-sm font-medium">Search events<input className="block w-full border rounded-md px-3 py-2 mt-1" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Event name"/></label><label className="text-sm font-medium">Show<select className="block border rounded-md px-3 py-2 mt-1 bg-white" value={filter} onChange={e=>setFilter(e.target.value)}>{["All","With attendees","Upcoming","Undated"].map(x=><option key={x}>{x}</option>)}</select></label></div>
+      {summary.error?<p role="alert" className="mt-5 text-amber-800">The live dining overview could not be loaded. Refresh to retry, or open the existing planner above.</p>:!data?<p className="mt-5">Loading saved events…</p>:<>
+        <p className="mt-4 text-sm text-slate-600">{rows.length} of {data.events.length} saved events</p>
+        <div className="mt-3 overflow-x-auto"><table className="w-full text-sm text-left"><thead className="bg-slate-100"><tr>{["Event","Date","Guest records","Seats assigned","Replies / invitations","Layout"].map(label=><th scope="col" key={label} className="px-3 py-3">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{rows.map(row=><tr key={row.source_event_id} className="hover:bg-slate-50"><th scope="row" className="font-medium px-3 py-3">{row.event_name}</th><td className="px-3 py-3 whitespace-nowrap">{row.event_date?dateLabel(row.event_date):"Not dated"}</td><td className="px-3 py-3">{row.guest_records}</td><td className="px-3 py-3">{row.seat_assignments}</td><td className="px-3 py-3">{row.active_invitations?row.reply_records+" / "+row.active_invitations:"—"}</td><td className="px-3 py-3">{row.configuration_count?"Saved":"Not configured"}</td></tr>)}</tbody></table></div>
+        {!rows.length&&<p className="mt-4 text-sm text-slate-600">No matching saved events.</p>}
+      </>}
+      <p className="mt-5 text-xs text-slate-500">Counts are recorded entries, not confirmed attendance or catering numbers. Duplicate or trial events remain separate; no events have been merged or changed.</p>
+    </section>
+  </>;
+}
+
 function Dashboard() {
   const [view,setView] = useState<View>("Dashboard");
   const [register,setRegister] = useState<Result<RegisterMember[]>>({});
@@ -256,19 +306,20 @@ function Dashboard() {
                 {events.error ? <p className="mt-5 text-amber-800">Calendar unavailable.</p> : !events.value ? <p className="mt-5">Loading calendar…</p> : !events.value.rows.length ? <p className="mt-5 text-slate-500">No upcoming events recorded on the website within 90 days.</p> : <ul className="mt-3 divide-y divide-slate-100">{events.value.rows.map(event => <li key={event.id} className="py-3 flex flex-wrap justify-between gap-2"><div><p className="font-medium">{event.title}</p><p className="text-sm text-slate-500">{event.location || ""}</p></div><time dateTime={event.event_date} className="text-sm text-slate-600">{dateLabel(event.event_date)}</time></li>)}</ul>}
                 {events.value && events.value.total > events.value.rows.length && <p className="text-xs mt-3">Showing first {events.value.rows.length} events.</p>}
               </section>
-              <section className={panel}><h2 className="text-lg font-semibold">Quick actions</h2><div className="mt-4 grid gap-2"><button className="rounded-md border px-4 py-3 text-left font-semibold" onClick={()=>setView("Membership")}>Open membership register</button><a className="rounded-md bg-amber-200 px-4 py-3 font-semibold text-slate-900 hover:bg-amber-300" href="https://radlett-table-plan.netlify.app/" target="_blank" rel="noopener noreferrer">Open table planner ↗</a><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/documents">Manage documents</Link><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/approvals">Review account approvals</Link><button className="rounded-md border px-4 py-3 text-left" onClick={()=>setView("Reports")}>View reports</button></div></section>
+              <section className={panel}><h2 className="text-lg font-semibold">Quick actions</h2><div className="mt-4 grid gap-2"><button className="rounded-md border px-4 py-3 text-left font-semibold" onClick={()=>setView("Membership")}>Open membership register</button><button className="rounded-md bg-amber-200 px-4 py-3 text-left font-semibold text-slate-900 hover:bg-amber-300" onClick={()=>setView("Dining")}>Table plan & dining overview</button><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/documents">Manage documents</Link><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/approvals">Review account approvals</Link><button className="rounded-md border px-4 py-3 text-left" onClick={()=>setView("Reports")}>View reports</button></div></section>
             </div>
-            <section className={panel}><div className="flex items-center justify-between gap-2 mb-4"><h2 className="text-lg font-semibold">Lodge tools</h2><button onClick={()=>setView("Tools")} className="underline text-sm">All tools</button></div><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{tools.slice(0,6).map(item=><ToolCard key={item.label} item={item}/>)}</div></section>
+            <section className={panel}><div className="flex items-center justify-between gap-2 mb-4"><h2 className="text-lg font-semibold">Lodge tools</h2><button onClick={()=>setView("Tools")} className="underline text-sm">All tools</button></div><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{tools.slice(0,6).map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview; open the existing planner.</p></button>:<ToolCard key={item.label} item={item}/>)}</div></section>
           </>}
           {view==="Membership" && <MembershipRegister data={register}/>}
+          {view==="Dining" && <Dining refresh={refresh}/>}
           {view==="Reports" && <>
             <div className="flex flex-wrap justify-between items-center gap-3"><p className="text-sm text-slate-600">Read-only reports from the Lodge register and existing website records.</p><button className="bg-slate-800 text-white px-4 py-2 rounded-md text-sm" onClick={downloadSummary} disabled={!updated}>Export summary CSV</button></div>
             <div className="grid md:grid-cols-2 gap-4"><GroupReport title="Website account status" data={accounts}/><GroupReport title="Document categories" data={documents}/></div>
             <div className="grid md:grid-cols-2 gap-4"><GroupReport title="Lodge membership status" data={registerStatus}/><GroupReport title="Active members by recorded rank" data={rankReport}/></div><section className={panel}><h2 className="text-lg font-semibold">Further membership and attendance reports</h2><p className="mt-2 text-sm text-slate-600">Age, anniversaries, progression and attendance need verified dates and attendance records. Website accounts are counted separately.</p></section>
             <section className={panel}><h2 className="text-lg font-semibold">Financial reports</h2><p className="mt-2 text-sm text-slate-600">Awaiting the Treasurer system connection. No balances or subscription figures are estimated.</p></section>
           </>}
-          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
-          <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
+          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
+          <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. The dining overview is live and read-only. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
         </div>
       </div>
     </div>
