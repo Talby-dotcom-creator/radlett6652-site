@@ -77,27 +77,66 @@ function RecoveryForm({ completing }: { completing: boolean }) {
   </form>;
 }
 
+function EmailLinkForm() {
+  const { user } = useAuth();
+  const [email, setEmail] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [problem, setProblem] = useState('');
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy || sent) return;
+    setBusy(true);
+    setProblem('');
+    try {
+      const { error } = await supabase.auth.signInWithOtp({
+        email: email.trim(),
+        options: {
+          shouldCreateUser: false,
+          emailRedirectTo: window.location.origin + '/members/connect',
+        },
+      });
+      if (error) throw error;
+      setSent(true);
+    } catch {
+      setProblem('The sign-in link could not be requested. Check the email address and try again in a minute.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <form className="space-y-4" onSubmit={submit}>
+    {user && <p className="rounded bg-amber-50 p-3 text-sm">Currently signed in as {user.email}. Open the new link from the inbox of the account you want to use.</p>}
+    <p>Receive a one-time sign-in link in your registered email inbox. You do not need a website password.</p>
+    <label className="block">Email address<input className={field} type="email" autoComplete="email" value={email} onChange={e => { setEmail(e.target.value); setSent(false); setProblem(''); }} disabled={busy} required /></label>
+    {sent && <p role="status" className="rounded bg-green-50 p-3 text-green-800">If this address is registered, a link will be sent. Check your inbox and spam folder. Open only the most recent link.</p>}
+    {problem && <p role="alert" className="rounded bg-red-50 p-3 text-red-800">{problem}</p>}
+    <button className={action} disabled={busy || sent} type="submit">{busy ? 'Please wait…' : 'Send sign-in link'}</button>
+    <Link className="block text-center underline" to="/login">Back to password sign-in</Link>
+  </form>;
+}
+
 const LoginPage: React.FC = () => {
   const { user } = useAuth();
   const params = new URLSearchParams(useLocation().search);
   const completing = params.get('recovery') === '1';
   const requesting = params.get('forgot') === '1';
   const recovery = completing || requesting;
-  if (user && !recovery) return <Navigate to="/members" replace />;
+  const emailLink = params.get('email') === '1';
+  if (user && !recovery && !emailLink) return <Navigate to="/members" replace />;
 
   return <div className="min-h-screen pt-36 pb-20 bg-neutral-50">
     <div className="container mx-auto px-4 md:px-6"><div className="max-w-md mx-auto">
       <div className="text-center mb-8">
         <div className="inline-flex items-center justify-center w-16 h-16 bg-primary-600 rounded-full mb-4"><LogIn className="w-8 h-8 text-white" /></div>
-        <h1 className="text-3xl font-heading font-bold text-primary-600 mb-2">{completing ? 'Choose a new password' : requesting ? 'Recover your Lodge account' : 'Member Access'}</h1>
-        {!recovery && <p className="text-neutral-600">Sign in to access the Members Area or create a new account</p>}
+        <h1 className="text-3xl font-heading font-bold text-primary-600 mb-2">{completing ? 'Choose a new password' : requesting ? 'Recover your Lodge account' : emailLink ? 'Sign in with an email link' : 'Member Access'}</h1>
+        {!recovery && !emailLink && <p className="text-neutral-600">Sign in to access the Members Area or create a new account</p>}
       </div>
       {params.get('expired') === '1' && <p className="mb-4 rounded bg-yellow-100 p-4">Your session expired. Please log in again.</p>}
       {params.get('reset') === '1' && <p className="mb-4 rounded bg-green-50 p-4 text-green-800">Password updated. Please sign in with your new password.</p>}
       <div className="bg-white rounded-lg p-6 shadow-medium">
-        {recovery ? <RecoveryForm key={String(completing)} completing={completing} /> : <><AuthForm /><Link className="mt-4 block text-center underline text-primary-600" to="/login?forgot=1">Forgot your password?</Link></>}
+        {recovery ? <RecoveryForm key={String(completing)} completing={completing} /> : emailLink ? <EmailLinkForm /> : <><AuthForm /><Link className="mt-4 block rounded-md bg-amber-200 px-4 py-3 font-semibold text-slate-900 text-center" to="/login?email=1">Sign in with an email link</Link><Link className="mt-4 block text-center underline text-primary-600" to="/login?forgot=1">Forgot your password?</Link></>}
       </div>
-      {!recovery && <div className="mt-8 bg-white rounded-lg p-6 shadow-soft">
+      {!recovery && !emailLink && <div className="mt-8 bg-white rounded-lg p-6 shadow-soft">
         <h3 className="font-heading font-semibold text-primary-600 mb-4">Member Area Features</h3>
         <ul className="space-y-3 text-sm text-neutral-600">
           <li><strong>Lodge Documents:</strong> Access important communications, bylaws, and forms</li>
