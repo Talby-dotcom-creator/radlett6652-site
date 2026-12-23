@@ -12,6 +12,7 @@ for (const [label,expected,identity,row,result] of [
  ['unassigned','other','other',null,'denied'],
  ['wrong owner','other','other',good,'denied'],
  ['disabled','pilot','pilot',{...good,enabled:false},'denied'],
+ ['unrecognised role','pilot','pilot',{...good,access_role:'other'},'denied'],
  ['member','pilot','pilot',{...good,access_role:'member'},'denied'],
  ['secretary','pilot','pilot',{...good,access_role:'secretary'},'denied'],
  ['treasurer','pilot','pilot',{...good,access_role:'treasurer'},'denied'],
@@ -20,3 +21,4 @@ for (const [label,expected,identity,row,result] of [
  const status=await checkConnect(expected,{identity:async()=>identity,assignment:async()=>{if(row==='error')throw Error();return row}})
  assert.equal(status,result,label);console.log('PASS',label)
 }
+
