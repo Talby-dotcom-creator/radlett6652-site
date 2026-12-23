@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
 import { supabase } from "../lib/supabase";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "../types/supabase";
 import { checkConnect } from "../lib/checkConnect";
 
 const api = {
@@ -57,14 +59,15 @@ export function PilotLink() {
 }
 
 
-type View = "Dashboard" | "Reports" | "Tools";
+type View = "Dashboard" | "Membership" | "Reports" | "Tools";
+type RegisterMember = { id: string; full_name: string; masonic_rank: string | null; lodge_office: string | null; membership_status: string };
 type Counts = { total: number; groups: Record<string, number>; complete: boolean };
 type EventRow = { id: string; title: string; event_date: string; location: string | null };
 type Events = { total: number; rows: EventRow[] };
 type Result<T> = { value?: T; error?: boolean };
 const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
 const ink = "#14213d";
-const headings = ["Dashboard", "Reports", "Tools"] as const;
+const headings = ["Dashboard", "Membership", "Reports", "Tools"] as const;
 
 function groupRows(values: (string | null)[], total: number): Counts {
   const groups: Record<string, number> = Object.create(null);
@@ -75,6 +78,22 @@ function groupRows(values: (string | null)[], total: number): Counts {
   return { total, groups, complete: values.length === total };
 }
 
+// Pilot-only table: keep the generated website types untouched.
+type RegisterDatabase = Omit<Database, "public"> & {
+  public: Omit<Database["public"],"Tables"> & {
+    Tables: Database["public"]["Tables"] & {
+      rc_membership_register: { Row: RegisterMember & { source_index: number; source_date: string; imported_at: string }; Insert: never; Update: never; Relationships: [] };
+    };
+  };
+};
+const registerClient = supabase as unknown as SupabaseClient<RegisterDatabase>;
+async function membershipRegister(): Promise<RegisterMember[]> {
+  const { data, count, error } = await registerClient.from("rc_membership_register")
+    .select("id,full_name,masonic_rank,lodge_office,membership_status", {count:"exact"})
+    .order("source_index").limit(1000);
+  if (error || count == null || count !== (data || []).length) throw Error("Register unavailable");
+  return data || [];
+}
 async function accountStats(): Promise<Counts> {
   const { data, count, error } = await supabase.from("member_profiles").select("status", { count: "exact" }).limit(1000);
   if (error || count == null) throw Error("Accounts unavailable");
@@ -111,7 +130,7 @@ const tools: Tool[] = [
   { label: "Meeting minutes", description: "Manage archived meeting minutes.", route: "/admin/minutes" },
   { label: "Lodge calendar", description: "Open the website events calendar.", route: "/events" },
   { label: "My profile", description: "Review your website account details.", route: "/members/profile" },
-  { label: "Lodge membership register", description: "Membership history, ranks, offices and anniversaries." },
+  { label: "Lodge membership register", description: "Membership history, ranks, offices and status." },
   { label: "Treasurer", description: "Subscriptions, cashbook and financial reports." },
   { label: "Lodge of Instruction", description: "Attendance, ceremony practice and weekly records." },
   { label: "Correspondence & forms", description: "Email groups, questionnaires and document templates." },
@@ -135,8 +154,46 @@ function GroupReport({ title, data }: { title: string; data: Result<Counts> }) {
   </section>;
 }
 
+function saveRegisterCsv(rows: RegisterMember[]) {
+  const quote = (value: string | null) => {
+    const plain = value || "";
+    const safe = /^[\s]*[=+@-]/.test(plain) ? "'" + plain : plain;
+    return '"' + safe.replace(/"/g, '""') + '"';
+  };
+  const lines = [["Name","Rank","Lodge office","Membership status"], ...rows.map(r => [r.full_name,r.masonic_rank,r.lodge_office,r.membership_status])];
+  const url = URL.createObjectURL(new Blob([lines.map(row=>row.map(quote).join(",")).join("\r\n")], {type:"text/csv;charset=utf-8"}));
+  const link = document.createElement("a");
+  link.href = url; link.download = "radlett-membership-register.csv"; link.click();
+  window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+function MembershipRegister({data}: {data: Result<RegisterMember[]>}) {
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("Active");
+  const rows = data.value || [];
+  const filtered = rows.filter(row => (status === "All" || row.membership_status === status) &&
+    [row.full_name,row.masonic_rank,row.lodge_office].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  return <>
+    <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-3">
+      {["Active","Inactive","Resigned","Deceased"].map(label=><button key={label} onClick={()=>setStatus(label)} aria-pressed={status===label} className="text-left rounded-xl border border-slate-200 bg-white p-4 shadow-sm hover:border-amber-500 focus-visible:ring-2 focus-visible:ring-amber-500"><p className="text-sm text-slate-600">{label}</p><p className="text-3xl font-semibold mt-2">{data.error?"—":data.value?rows.filter(r=>r.membership_status===label).length:"…"}</p></button>)}
+    </div>
+    <section className={panel}>
+      <div className="flex flex-wrap justify-between gap-3 items-start"><div><h2 className="text-lg font-semibold">Lodge membership register</h2><p className="text-sm text-slate-600 mt-1">Read-only snapshot from the supplied December 2026 register. Historical members are kept separate from active members.</p></div><button disabled={!data.value || !filtered.length} onClick={()=>saveRegisterCsv(filtered)} className="bg-slate-800 disabled:opacity-40 text-white px-4 py-2 rounded-md text-sm">Export filtered CSV</button></div>
+      <div className="flex flex-wrap gap-3 mt-5"><label className="flex-1 min-w-[190px] text-sm font-medium">Search members<input className="block w-full border rounded-md px-3 py-2 mt-1" placeholder="Name, rank or office" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+      <label className="text-sm font-medium">Membership status<select className="block border rounded-md px-3 py-2 mt-1 bg-white" value={status} onChange={e=>setStatus(e.target.value)}>{["All","Active","Inactive","Resigned","Deceased"].map(x=><option key={x}>{x}</option>)}</select></label></div>
+      {data.error ? <p role="alert" className="mt-5 text-amber-800">The membership register could not be loaded. Refresh to retry.</p> : !data.value ? <p role="status" className="mt-5">Loading register…</p> : <>
+        <p role="status" className="mt-4 text-sm text-slate-600">{filtered.length} of {rows.length} records</p>
+        <div className="overflow-x-auto mt-3"><table className="w-full text-left text-sm"><thead className="bg-slate-100"><tr>{["Member","Rank","Lodge office","Status"].map(x=><th key={x} scope="col" className="px-3 py-3">{x}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{filtered.map(row=><tr key={row.id} className="hover:bg-slate-50"><th scope="row" className="px-3 py-3 font-medium text-slate-900 whitespace-nowrap">{row.full_name}</th><td className="px-3 py-3">{row.masonic_rank || "Not recorded"}</td><td className="px-3 py-3">{row.lodge_office || "—"}</td><td className="px-3 py-3"><span className={"inline-block rounded-full px-2 py-1 text-xs font-medium "+(row.membership_status==="Active"?"bg-green-100 text-green-900":"bg-slate-100 text-slate-700")}>{row.membership_status}</span></td></tr>)}</tbody></table></div>
+        {!filtered.length && <p className="mt-4 text-sm text-slate-600">No matching members.</p>}
+      </>}
+      <p className="text-xs text-slate-500 mt-5">Contact details, dates and account linking are deferred for officer review. This register does not change anyone’s website access.</p>
+    </section>
+  </>;
+}
+
 function Dashboard() {
   const [view,setView] = useState<View>("Dashboard");
+  const [register,setRegister] = useState<Result<RegisterMember[]>>({});
   const [accounts,setAccounts] = useState<Result<Counts>>({});
   const [documents,setDocuments] = useState<Result<Counts>>({});
   const [events,setEvents] = useState<Result<Events>>({});
@@ -145,9 +202,10 @@ function Dashboard() {
   const [updated,setUpdated] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
-    setAccounts({}); setDocuments({}); setEvents({}); setUpdated(null);
+    setRegister({}); setAccounts({}); setDocuments({}); setEvents({}); setUpdated(null);
     const load = async () => {
       await Promise.all([
+        membershipRegister().then(value => { if(active) setRegister({value}); }, () => { if(active) setRegister({error:true}); }),
         accountStats().then(value => { if(active) setAccounts({value}); }, () => { if(active) setAccounts({error:true}); }),
         documentStats().then(value => { if(active) setDocuments({value}); }, () => { if(active) setDocuments({error:true}); }),
         upcomingEvents().then(value => { if(active) setEvents({value}); }, () => { if(active) setEvents({error:true}); }),
@@ -158,9 +216,12 @@ function Dashboard() {
     return () => { active = false; };
   }, [refresh]);
   const selectedTools = tools.filter(t => (t.label+" "+t.description).toLowerCase().includes(search.trim().toLowerCase()));
-  const hasError = accounts.error || documents.error || events.error;
+  const hasError = register.error || accounts.error || documents.error || events.error;
+  const registerStatus: Result<Counts> = register.error ? {error:true} : register.value ? {value:groupRows(register.value.map(r=>r.membership_status),register.value.length)} : {};
+  const activeRows = register.value?.filter(r=>r.membership_status==="Active");
+  const rankReport: Result<Counts> = register.error ? {error:true} : activeRows ? {value:groupRows(activeRows.map(r=>r.masonic_rank || "Not recorded"),activeRows.length)} : {};
   function downloadSummary() {
-    const rows = [["Report","Count"],["Website accounts",accounts.value?.total ?? "Unavailable"],["Lodge documents",documents.value?.total ?? "Unavailable"],["Events in next 90 days",events.value?.total ?? "Unavailable"]];
+    const rows = [["Report","Count"],["Active Lodge members",activeRows?.length ?? "Unavailable"],["All register records",register.value?.length ?? "Unavailable"],["Website accounts",accounts.value?.total ?? "Unavailable"],["Lodge documents",documents.value?.total ?? "Unavailable"],["Events in next 90 days",events.value?.total ?? "Unavailable"]];
     const blob = new Blob([rows.map(row => row.join(",")).join("\r\n")], {type:"text/csv;charset=utf-8"});
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a"); link.href=url; link.download="radlett-connect-summary.csv"; link.click();
@@ -184,7 +245,8 @@ function Dashboard() {
           <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-2xl font-semibold text-slate-900">{view}</h2><div className="flex items-center gap-3"><span className="text-xs text-slate-500" role="status">{updated ? "Updated "+updated : "Loading website data…"}</span><button className="rounded-md border bg-white px-3 py-2 text-sm" onClick={()=>setRefresh(n=>n+1)}>Refresh</button></div></div>
           {hasError && <p role="alert" className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm text-amber-900">Some website data could not be loaded. Refresh to retry.</p>}
           {view==="Dashboard" && <>
-            <div className="grid sm:grid-cols-3 gap-4">
+            <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-4">
+              <Metric label="Active Lodge members" value={register.error?"Unavailable":activeRows?.length ?? "…"} hint="Imported Lodge register, awaiting review"/>
               <Metric label="Website accounts" value={show(accounts)} hint="Account records, including pending and inactive"/>
               <Metric label="Lodge documents" value={show(documents)} hint="Records in the existing website"/>
               <Metric label="Upcoming events" value={show(events)} hint="Next 90 days"/>
@@ -194,17 +256,18 @@ function Dashboard() {
                 {events.error ? <p className="mt-5 text-amber-800">Calendar unavailable.</p> : !events.value ? <p className="mt-5">Loading calendar…</p> : !events.value.rows.length ? <p className="mt-5 text-slate-500">No upcoming events recorded on the website within 90 days.</p> : <ul className="mt-3 divide-y divide-slate-100">{events.value.rows.map(event => <li key={event.id} className="py-3 flex flex-wrap justify-between gap-2"><div><p className="font-medium">{event.title}</p><p className="text-sm text-slate-500">{event.location || ""}</p></div><time dateTime={event.event_date} className="text-sm text-slate-600">{dateLabel(event.event_date)}</time></li>)}</ul>}
                 {events.value && events.value.total > events.value.rows.length && <p className="text-xs mt-3">Showing first {events.value.rows.length} events.</p>}
               </section>
-              <section className={panel}><h2 className="text-lg font-semibold">Quick actions</h2><div className="mt-4 grid gap-2"><a className="rounded-md bg-amber-200 px-4 py-3 font-semibold text-slate-900 hover:bg-amber-300" href="https://radlett-table-plan.netlify.app/" target="_blank" rel="noopener noreferrer">Open table planner ↗</a><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/documents">Manage documents</Link><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/approvals">Review account approvals</Link><button className="rounded-md border px-4 py-3 text-left" onClick={()=>setView("Reports")}>View reports</button></div></section>
+              <section className={panel}><h2 className="text-lg font-semibold">Quick actions</h2><div className="mt-4 grid gap-2"><button className="rounded-md border px-4 py-3 text-left font-semibold" onClick={()=>setView("Membership")}>Open membership register</button><a className="rounded-md bg-amber-200 px-4 py-3 font-semibold text-slate-900 hover:bg-amber-300" href="https://radlett-table-plan.netlify.app/" target="_blank" rel="noopener noreferrer">Open table planner ↗</a><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/documents">Manage documents</Link><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/approvals">Review account approvals</Link><button className="rounded-md border px-4 py-3 text-left" onClick={()=>setView("Reports")}>View reports</button></div></section>
             </div>
             <section className={panel}><div className="flex items-center justify-between gap-2 mb-4"><h2 className="text-lg font-semibold">Lodge tools</h2><button onClick={()=>setView("Tools")} className="underline text-sm">All tools</button></div><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{tools.slice(0,6).map(item=><ToolCard key={item.label} item={item}/>)}</div></section>
           </>}
+          {view==="Membership" && <MembershipRegister data={register}/>}
           {view==="Reports" && <>
-            <div className="flex flex-wrap justify-between items-center gap-3"><p className="text-sm text-slate-600">Read-only reports from the existing website records.</p><button className="bg-slate-800 text-white px-4 py-2 rounded-md text-sm" onClick={downloadSummary} disabled={!updated}>Export summary CSV</button></div>
+            <div className="flex flex-wrap justify-between items-center gap-3"><p className="text-sm text-slate-600">Read-only reports from the Lodge register and existing website records.</p><button className="bg-slate-800 text-white px-4 py-2 rounded-md text-sm" onClick={downloadSummary} disabled={!updated}>Export summary CSV</button></div>
             <div className="grid md:grid-cols-2 gap-4"><GroupReport title="Website account status" data={accounts}/><GroupReport title="Document categories" data={documents}/></div>
-            <section className={panel}><h2 className="text-lg font-semibold">Membership and attendance reports</h2><p className="mt-2 text-sm text-slate-600">Awaiting the verified Lodge membership register and attendance history. Rank, age, anniversaries, progression and attendance will use those records. Website accounts are reported separately.</p></section>
+            <div className="grid md:grid-cols-2 gap-4"><GroupReport title="Lodge membership status" data={registerStatus}/><GroupReport title="Active members by recorded rank" data={rankReport}/></div><section className={panel}><h2 className="text-lg font-semibold">Further membership and attendance reports</h2><p className="mt-2 text-sm text-slate-600">Age, anniversaries, progression and attendance need verified dates and attendance records. Website accounts are counted separately.</p></section>
             <section className={panel}><h2 className="text-lg font-semibold">Financial reports</h2><p className="mt-2 text-sm text-slate-600">Awaiting the Treasurer system connection. No balances or subscription figures are estimated.</p></section>
           </>}
-          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=><ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
+          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
           <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
         </div>
       </div>
