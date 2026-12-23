@@ -1,5 +1,5 @@
 // src/contexts/AuthContext.tsx
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { User } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabase";
 import { MemberProfile } from "../types";
@@ -33,132 +33,99 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   const [loading, setLoading] = useState(true);
   const [needsPasswordReset, setNeedsPasswordReset] = useState(false);
 
-  // ---------------------------------------------------------------------------
-  // 🔍 Load member profile from Supabase
-  // ---------------------------------------------------------------------------
-  const loadProfile = async (user: User) => {
-    try {
-      if (import.meta.env.DEV) console.log("Loading member profile");
-      const prof = await api.getMemberProfile(user.id);
+  // Keep the profile bound to the current session, including while it loads.
+  const currentUser = useRef<User | null>(null);
+  const request = useRef(0);
+  const mounted = useRef(false);
 
-      if (prof) {
-        if (import.meta.env.DEV) console.log("Member profile loaded");
-        setProfile(prof);
-      } else {
-        if (import.meta.env.DEV) console.warn("No member profile found");
-        setProfile(null);
+  const loadProfile = async (account: User) => {
+    if (!mounted.current || currentUser.current?.id !== account.id) return;
+    const ticket = ++request.current;
+    setLoading(true);
+    try {
+      const prof = await api.getMemberProfile(account.id);
+      if (mounted.current && request.current === ticket &&
+          currentUser.current?.id === account.id) {
+        setProfile(prof?.user_id === account.id ? prof : null);
       }
-    } catch (err: any) {
-      console.error("💥 Error loading profile:", err.message);
-      setProfile(null);
+    } catch {
+      if (mounted.current && request.current === ticket) setProfile(null);
+    } finally {
+      if (mounted.current && request.current === ticket) setLoading(false);
     }
   };
 
-  // ---------------------------------------------------------------------------
-  // 🧠 Initialize session once on mount
-  // ---------------------------------------------------------------------------
   useEffect(() => {
-    if (import.meta.env.DEV) console.log("Auth context mounted");
-    let isMounted = true;
+    mounted.current = true;
+    currentUser.current = null;
+    setLoading(true);
+    let initialized = false;
+    let pending: ReturnType<typeof setTimeout> | undefined;
 
-    const getInitialSession = async () => {
-      try {
-        if (import.meta.env.DEV) console.log("Loading initial session");
-        const {
-          data: { session },
-          error,
-        } = await supabase.auth.getSession();
+    // INITIAL_SESSION also handles the session created by an email sign-in link.
+    // No asynchronous Supabase work inside the auth event callback.
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!mounted.current) return;
+      const account = session?.user ?? null;
+      const changed = currentUser.current?.id !== account?.id;
+      const first = !initialized;
+      initialized = true;
+      currentUser.current = account;
+      setUser(account);
 
-        if (error) throw error;
-
-        if (!isMounted) return;
-
-        const currentUser = session?.user ?? null;
-        setUser(currentUser);
-
-        if (currentUser) {
-          // ✅ Detect temporary password state
-          const pwReset = !!currentUser?.app_metadata?.provider_token;
-          setNeedsPasswordReset(pwReset);
-
-          // ✅ Load the profile asynchronously
-          setTimeout(() => loadProfile(currentUser), 0);
-        } else {
-          setProfile(null);
-          setNeedsPasswordReset(false);
-        }
-      } catch (err: any) {
-        console.error("❌ Error in getInitialSession:", err.message);
-        setUser(null);
+      if (!account) {
+        ++request.current;
+        if (pending !== undefined) clearTimeout(pending);
         setProfile(null);
         setNeedsPasswordReset(false);
-      } finally {
         setLoading(false);
+        return;
       }
-    };
 
-    getInitialSession();
+      if (event === "PASSWORD_RECOVERY") setNeedsPasswordReset(true);
+      else if (first || changed)
+        setNeedsPasswordReset(!!account.app_metadata?.provider_token);
 
-    // -------------------------------------------------------------------------
-    // 🔄 Subscribe to auth state changes
-    // -------------------------------------------------------------------------
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
-      if (import.meta.env.DEV) console.log("Authentication state changed", event);
-
-      const currentUser = session?.user ?? null;
-      setUser(currentUser);
-
-      if (currentUser) {
-        const pwReset = event === "PASSWORD_RECOVERY";
-        setNeedsPasswordReset(pwReset);
-        setTimeout(() => loadProfile(currentUser), 0);
-      } else if (event === "SIGNED_OUT") {
-        setUser(null);
+      if (first || changed) {
+        ++request.current;
+        if (pending !== undefined) clearTimeout(pending);
         setProfile(null);
-        setNeedsPasswordReset(false);
+        setLoading(true);
+        pending = setTimeout(() => { void loadProfile(account); }, 0);
+      } else if (event === "USER_UPDATED") {
+        if (pending !== undefined) clearTimeout(pending);
+        pending = setTimeout(() => { void loadProfile(account); }, 0);
       }
-
-      setLoading(false);
     });
 
     return () => {
-      if (import.meta.env.DEV) console.log("Auth context cleanup");
-      isMounted = false;
+      mounted.current = false;
+      ++request.current;
+      currentUser.current = null;
+      if (pending !== undefined) clearTimeout(pending);
       subscription.unsubscribe();
     };
   }, []);
 
-  // ---------------------------------------------------------------------------
-  // 🚪 Sign out logic
-  // ---------------------------------------------------------------------------
   const signOut = async () => {
-    if (import.meta.env.DEV) console.log("Signing out");
     try {
-      await supabase.auth.signOut();
-      setUser(null);
-      setProfile(null);
-      setNeedsPasswordReset(false);
-      if (import.meta.env.DEV) console.log("Signed out successfully");
-    } catch (err: any) {
-      console.error("❌ Error signing out:", err.message);
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+      // SIGNED_OUT invalidates the pending profile request.
+    } catch (err) {
+      console.error("Error signing out", err);
     }
   };
 
-  // Allow manual profile refresh from callers (used in some admin/dev pages)
   const refreshProfile = async () => {
-    if (user) {
-      await loadProfile(user);
-    }
+    const account = currentUser.current;
+    if (account) await loadProfile(account);
   };
 
-  // Force a reload cycle (sets loading and re-fetches profile if possible)
   const forceRefresh = () => {
-    setLoading(true);
-    if (user) {
-      loadProfile(user).finally(() => setLoading(false));
-    } else {
+    const account = currentUser.current;
+    if (account) void loadProfile(account);
+    else {
       setProfile(null);
       setLoading(false);
     }
