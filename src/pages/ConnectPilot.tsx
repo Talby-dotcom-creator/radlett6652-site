@@ -59,7 +59,7 @@ export function PilotLink() {
 }
 
 
-type View = "Dashboard" | "Membership" | "Dining" | "Reports" | "Tools";
+type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Reports" | "Tools";
 type RegisterMember = { id: string; full_name: string; masonic_rank: string | null; lodge_office: string | null; membership_status: string };
 type Counts = { total: number; groups: Record<string, number>; complete: boolean };
 type EventRow = { id: string; title: string; event_date: string; location: string | null };
@@ -67,7 +67,7 @@ type Events = { total: number; rows: EventRow[] };
 type Result<T> = { value?: T; error?: boolean };
 const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
 const ink = "#14213d";
-const headings = ["Dashboard", "Membership", "Dining", "Reports", "Tools"] as const;
+const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Reports", "Tools"] as const;
 
 function groupRows(values: (string | null)[], total: number): Counts {
   const groups: Record<string, number> = Object.create(null);
@@ -132,7 +132,7 @@ const tools: Tool[] = [
   { label: "My profile", description: "Review your website account details.", route: "/members/profile" },
   { label: "Lodge membership register", description: "Membership history, ranks, offices and status." },
   { label: "Treasurer", description: "Subscriptions, cashbook and financial reports." },
-  { label: "Lodge of Instruction", description: "Attendance, ceremony practice and weekly records." },
+  { label: "Lodge of Instruction", description: "Private attendance summary from your local minutes backup." },
   { label: "Correspondence & forms", description: "Email groups, questionnaires and document templates." },
   { label: "Candidate tracker", description: "Track enquiries and candidate progression." },
   { label: "Officer succession", description: "Manage appointments and handover." },
@@ -241,6 +241,87 @@ function Dining({refresh}:{refresh:number}) {
   </>;
 }
 
+type LoiMeetingSummary = { date:string; total:number|null; radlett:number|null };
+type LoiSnapshot = { createdAt:string; meetings:LoiMeetingSummary[] };
+function parseLoiBackup(raw:string):LoiSnapshot {
+  const data:unknown = JSON.parse(raw);
+  const object = (v:unknown):v is Record<string,unknown> => !!v && typeof v==="object" && !Array.isArray(v);
+  const count = (v:unknown):v is number => typeof v==="number" && Number.isSafeInteger(v) && v>=0 && v<=10000;
+  const validDate = (v:unknown):v is string => typeof v==="string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0,10)===v;
+  if (!object(data) || data.app!=="LOI Minutes Generator" || data.backupVersion!==2 ||
+      typeof data.createdAt!=="string" || !Number.isFinite(Date.parse(data.createdAt)) ||
+      !Array.isArray(data.members) || !Array.isArray(data.meetings) || data.meetings.length>10000) {
+    throw Error("Choose a version 2 full JSON backup from the LOI Minutes Generator.");
+  }
+  const seen = new Set<string>();
+  const meetings:LoiMeetingSummary[] = [];
+  for (const entry of data.meetings) {
+    if (!object(entry) || typeof entry.id!=="string" || !entry.id || seen.has(entry.id) || !validDate(entry.meetingDate)) {
+      throw Error("A saved meeting has a missing, invalid or duplicate identifier/date. Check the backup in the original app.");
+    }
+    seen.add(entry.id);
+    const s=entry.attendanceSummary;
+    let total:number|null=null, radlett:number|null=null;
+    if (entry.attendanceRecordComplete===true && object(s)) {
+      const {total:t,Radlett:r,Elstree:e,Aldenham:a,OtherLodges:o}=s;
+      if (count(t)&&count(r)&&count(e)&&count(a)&&count(o)&&r+e+a+o===t) { total=t;radlett=r; }
+    }
+    meetings.push({date:entry.meetingDate,total,radlett});
+  }
+  return {createdAt:new Date(data.createdAt).toISOString(),meetings:meetings.sort((a,b)=>b.date.localeCompare(a.date))};
+}
+
+function LoiOverview() {
+  const [snapshot,setSnapshot]=useState<LoiSnapshot|null>(null);
+  const [error,setError]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [year,setYear]=useState("All");
+  async function chooseBackup(file:File|undefined) {
+    if (!file) return;
+    setSnapshot(null);setError("");setBusy(true);setYear("All");
+    try {
+      if (!/\.json$/i.test(file.name) || file.size>50*1024*1024) throw Error("Choose a JSON backup no larger than 50 MB.");
+      setSnapshot(parseLoiBackup(await file.text()));
+    } catch (e) {
+      setError(e instanceof SyntaxError?"The selected file isn't a readable JSON backup.":e instanceof Error?e.message:"Backup could not be read.");
+    } finally {setBusy(false);}
+  }
+  const years=Array.from(new Set((snapshot?.meetings||[]).map(m=>m.date.slice(0,4)))).sort().reverse();
+  const rows=(snapshot?.meetings||[]).filter(m=>year==="All"||m.date.startsWith(year+"-"));
+  const complete=rows.filter(m=>m.total!==null && m.radlett!==null);
+  const total=complete.reduce((n,m)=>n+(m.total??0),0);
+  const radlett=complete.reduce((n,m)=>n+(m.radlett??0),0);
+  return <>
+    <section className={panel}>
+      <h2 className="text-lg font-semibold text-slate-900">Elstree Lodge of Instruction No. 3092</h2>
+      <p className="mt-2 text-sm text-slate-700">Joint Elstree, Radlett and Aldenham LOI. The existing Minutes Generator remains the source of record; this summary is separate from Radlett's Lodge register.</p>
+      <div className="mt-4 rounded-lg bg-slate-50 border border-slate-200 p-4">
+        <h3 className="font-semibold text-slate-900">Read a backup on this device</h3>
+        <ol className="mt-2 list-decimal pl-5 text-sm text-slate-700 space-y-1"><li>Open your LOI Minutes Generator desktop shortcut.</li><li>Under Data Safety, select Back Up Now to create a full JSON backup.</li><li>Choose that backup below.</li></ol>
+        <p className="mt-3 text-sm text-slate-600">Only meeting dates and verified attendance totals are displayed. Names, minutes, signatures, notes and charity amounts are not displayed or saved. The file is processed in this browser only, not uploaded or retained by Radlett Connect.</p>
+        <div className="mt-4 flex flex-wrap items-center gap-3"><label className="text-sm font-medium text-slate-800">Full backup (.json)<input aria-label="Choose LOI full backup" type="file" accept=".json,application/json" disabled={busy} className="mt-1 block max-w-full text-sm" onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value="";void chooseBackup(file);}}/></label>{snapshot&&<button className="rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-800" onClick={()=>{setSnapshot(null);setYear("All");}}>Clear summary</button>}</div>
+        {busy&&<p role="status" className="mt-3 text-sm text-slate-600">Reading backup…</p>}
+        {error&&<p role="alert" className="mt-3 text-sm text-amber-900">{error}</p>}
+        {snapshot&&<p role="status" className="mt-3 text-xs text-slate-600">Backup created {new Intl.DateTimeFormat("en-GB",{dateStyle:"medium",timeStyle:"short",timeZone:"Europe/London"}).format(new Date(snapshot.createdAt))}. This is a snapshot, not a live connection.</p>}
+      </div>
+    </section>
+    {snapshot&&<>
+      <section className={panel}><label className="text-sm font-medium text-slate-800">Meeting year<select className="ml-3 border rounded-md px-3 py-2 bg-white" value={year} onChange={e=>setYear(e.target.value)}>{["All",...years].map(y=><option key={y}>{y}</option>)}</select></label></section>
+      <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-3">
+        <Metric label="Saved meeting records" value={rows.length} hint="Includes saved drafts"/>
+        <Metric label="Complete attendance" value={complete.length} hint="Records with consistent complete totals"/>
+        <Metric label="Average attendance" value={complete.length?(total/complete.length).toFixed(1):"—"} hint="Complete records only"/>
+        <Metric label="Radlett attendances" value={complete.length?radlett:"—"} hint="Visits across complete records, not unique people"/>
+      </div>
+      <section className={panel}><h2 className="text-lg font-semibold text-slate-900">Meeting attendance</h2>
+        <div className="overflow-x-auto mt-3"><table className="w-full text-left text-sm"><thead className="bg-slate-100"><tr>{["Meeting date","Total attendance","Radlett attendance","Record status"].map(h=><th key={h} scope="col" className="px-3 py-3">{h}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{rows.map((m,i)=><tr key={m.date+"-"+i}><th scope="row" className="px-3 py-3 font-medium">{dateLabel(m.date)}</th><td className="px-3 py-3">{m.total??"—"}</td><td className="px-3 py-3">{m.radlett??"—"}</td><td className="px-3 py-3">{m.total===null?"Incomplete or inconsistent":"Complete attendance"}</td></tr>)}</tbody></table></div>
+        {!rows.length&&<p className="mt-3 text-sm text-slate-600">No saved records for this selection.</p>}
+        <p className="mt-4 text-xs text-slate-500">Duplicate dates may represent separate saved records. Attendance completeness does not imply that minutes have been approved. No meeting or backup is modified.</p>
+      </section>
+    </>}
+  </>;
+}
+
 function Dashboard() {
   const [view,setView] = useState<View>("Dashboard");
   const [register,setRegister] = useState<Result<RegisterMember[]>>({});
@@ -312,13 +393,14 @@ function Dashboard() {
           </>}
           {view==="Membership" && <MembershipRegister data={register}/>}
           {view==="Dining" && <Dining refresh={refresh}/>}
+          {view==="Lodge of Instruction" && <LoiOverview/>}
           {view==="Reports" && <>
             <div className="flex flex-wrap justify-between items-center gap-3"><p className="text-sm text-slate-600">Read-only reports from the Lodge register and existing website records.</p><button className="bg-slate-800 text-white px-4 py-2 rounded-md text-sm" onClick={downloadSummary} disabled={!updated}>Export summary CSV</button></div>
             <div className="grid md:grid-cols-2 gap-4"><GroupReport title="Website account status" data={accounts}/><GroupReport title="Document categories" data={documents}/></div>
             <div className="grid md:grid-cols-2 gap-4"><GroupReport title="Lodge membership status" data={registerStatus}/><GroupReport title="Active members by recorded rank" data={rankReport}/></div><section className={panel}><h2 className="text-lg font-semibold">Further membership and attendance reports</h2><p className="mt-2 text-sm text-slate-600">Age, anniversaries, progression and attendance need verified dates and attendance records. Website accounts are counted separately.</p></section>
             <section className={panel}><h2 className="text-lg font-semibold">Financial reports</h2><p className="mt-2 text-sm text-slate-600">Awaiting the Treasurer system connection. No balances or subscription figures are estimated.</p></section>
           </>}
-          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
+          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
           <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. The dining overview is live and read-only. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
         </div>
       </div>
