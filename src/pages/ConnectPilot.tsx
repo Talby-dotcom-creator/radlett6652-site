@@ -59,7 +59,7 @@ export function PilotLink() {
 }
 
 
-type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Reports" | "Tools";
+type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Tools";
 type RegisterMember = { id: string; full_name: string; masonic_rank: string | null; lodge_office: string | null; membership_status: string };
 type Counts = { total: number; groups: Record<string, number>; complete: boolean };
 type EventRow = { id: string; title: string; event_date: string; location: string | null };
@@ -67,7 +67,7 @@ type Events = { total: number; rows: EventRow[] };
 type Result<T> = { value?: T; error?: boolean };
 const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
 const ink = "#14213d";
-const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Reports", "Tools"] as const;
+const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Tools"] as const;
 
 function groupRows(values: (string | null)[], total: number): Counts {
   const groups: Record<string, number> = Object.create(null);
@@ -322,24 +322,123 @@ function LoiOverview() {
   </>;
 }
 
+type ReminderRow = {id:string;title:string;due_date:string;category:string;completed:boolean;created_at:string;owner_id:string};
+const reminderCategories = ["General","Summons","Dining","Birthday","Masonic anniversary","LOI","Meeting"] as const;
+type ReminderCategory = typeof reminderCategories[number];
+type ReminderDatabase = Omit<Database,"public"> & {public:Omit<Database["public"],"Tables"> & {Tables:Database["public"]["Tables"] & {
+  rc_pilot_reminders:{Row:ReminderRow;Insert:{title:string;due_date:string;category:ReminderCategory};Update:{title?:string;due_date?:string;category?:ReminderCategory;completed?:boolean};Relationships:[]};
+}}};
+const reminderClient=supabase as unknown as SupabaseClient<ReminderDatabase>;
+async function loadReminders():Promise<ReminderRow[]> {
+  const {data,error,count}=await reminderClient.from("rc_pilot_reminders").select("id,title,due_date,category,completed,created_at,owner_id",{count:"exact"}).order("due_date").order("created_at").limit(1000);
+  if(error||count==null||count!==(data||[]).length) throw Error("Reminders unavailable");
+  return data||[];
+}
+
+type CalendarItem={id:string;date:string;title:string;detail:string;source:"Centre booking"|"Website event"|"Private reminder"};
+const centreBookings:CalendarItem[]=[
+  {id:"centre-2027-02-13",date:"2027-02-13",title:"Radlett Lodge meeting",detail:"Radlett Masonic Centre · afternoon",source:"Centre booking"},
+  {id:"centre-2027-04-03",date:"2027-04-03",title:"Radlett Lodge meeting",detail:"Radlett Masonic Centre · afternoon",source:"Centre booking"},
+  {id:"centre-2027-07-10",date:"2027-07-10",title:"Radlett Lodge meeting",detail:"Radlett Masonic Centre · afternoon",source:"Centre booking"}
+];
+function londonDay(date:Date=new Date()):string {
+  const parts=new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/London",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(date);
+  return ["year","month","day"].map(k=>parts.find(p=>p.type===k)?.value).join("-");
+}
+function plusDays(day:string,offset:number):string {
+  const date=new Date(day+"T00:00:00Z");date.setUTCDate(date.getUTCDate()+offset);return date.toISOString().slice(0,10);
+}
+function calendarItems(events:EventRow[],reminders:ReminderRow[],today:string,all:boolean):CalendarItem[] {
+  const end=plusDays(today,90);
+  return [...centreBookings,
+    ...events.map((r):CalendarItem=>({id:"website-"+r.id,date:londonDay(new Date(r.event_date)),title:r.title,detail:r.location||"",source:"Website event"})),
+    ...reminders.filter(r=>!r.completed).map((r):CalendarItem=>({id:"reminder-"+r.id,date:r.due_date,title:r.title,detail:r.category,source:"Private reminder"}))
+  ].filter(r=>r.date>=today&&(all||r.date<=end)).sort((a,b)=>a.date.localeCompare(b.date)||a.title.localeCompare(b.title));
+}
+function CalendarTimeline({events,reminders,all=false}:{events:Result<Events>;reminders:Result<ReminderRow[]>;all?:boolean}) {
+  const today=londonDay();
+  const rows=calendarItems(events.value?.rows||[],reminders.value||[],today,all);
+  const overdue=(reminders.value||[]).filter(r=>!r.completed&&r.due_date<today);
+  return <>
+    {events.error&&<p role="alert" className="mt-3 text-sm text-amber-900">Website calendar unavailable.</p>}
+    {reminders.error&&<p role="alert" className="mt-3 text-sm text-amber-900">Private reminders unavailable.</p>}
+    {(!events.value&&!events.error||!reminders.value&&!reminders.error)&&<p role="status" className="mt-3 text-sm text-slate-600">Checking website events and reminders…</p>}
+    {!!overdue.length&&<p className="mt-3 rounded-md bg-amber-50 p-3 text-sm text-amber-900">{overdue.length} overdue private reminder{overdue.length===1?"":"s"} — see the reminders list.</p>}
+    <ul className="mt-3 divide-y divide-slate-100">{rows.map(r=><li key={r.id} className="py-3 flex flex-wrap justify-between gap-2"><div><p className="font-medium text-slate-900">{r.title}</p><p className="text-xs text-slate-600">{r.source}{r.detail?" · "+r.detail:""}</p></div><time dateTime={r.date} className="text-sm text-slate-700">{dateLabel(r.date)}</time></li>)}</ul>
+    {!rows.length&&<p className="mt-3 text-sm text-slate-600">No entries found for this period in available sources.</p>}
+    {events.value&&events.value.total>events.value.rows.length&&<p className="text-xs mt-3 text-slate-600">Website event list limited to {events.value.rows.length} records.</p>}
+  </>;
+}
+function CalendarOverview({events,reminders,onRefresh}:{events:Result<Events>;reminders:Result<ReminderRow[]>;onRefresh:()=>void}) {
+  const [all,setAll]=useState(false);
+  const [title,setTitle]=useState("");
+  const [due,setDue]=useState(londonDay);
+  const [category,setCategory]=useState<ReminderCategory>("General");
+  const [filter,setFilter]=useState("Open");
+  const [editing,setEditing]=useState<string|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [notice,setNotice]=useState("");
+  const [error,setError]=useState("");
+  const today=londonDay();
+  const rows=(reminders.value||[]).filter(r=>filter==="All"||(filter==="Completed"?r.completed:!r.completed));
+  function resetForm(){setEditing(null);setTitle("");setDue(londonDay());setCategory("General");}
+  async function save(e:React.FormEvent) {
+    e.preventDefault();if(busy)return;setNotice("");setError("");
+    if(!title.trim()||title.trim().length>160||!/^\d{4}-\d{2}-\d{2}$/.test(due)||due<"2020-01-01"||due>"2100-12-31"){setError("Enter a title and valid date.");return;}
+    setBusy(true);
+    try {
+      const values={title:title.trim(),due_date:due,category};
+      const result=editing?await reminderClient.from("rc_pilot_reminders").update(values).eq("id",editing).select("id").single():await reminderClient.from("rc_pilot_reminders").insert(values).select("id").single();
+      if(result.error||!result.data)throw Error("Reminder could not be saved.");
+      setNotice(editing?"Reminder updated.":"Reminder added.");resetForm();onRefresh();
+    } catch {setError("Unable to save reminder. Check your administrator session and retry.");} finally {setBusy(false);}
+  }
+  async function toggle(r:ReminderRow) {
+    if(busy)return;setError("");setNotice("");setBusy(true);
+    try {
+      const result=await reminderClient.from("rc_pilot_reminders").update({completed:!r.completed}).eq("id",r.id).select("id").single();
+      if(result.error||!result.data)throw Error("Update failed");
+      setNotice(r.completed?"Reminder reopened.":"Reminder completed.");onRefresh();
+    } catch {setError("Unable to update reminder. Refresh and retry.");} finally {setBusy(false);}
+  }
+  return <>
+    <section className={panel}><div className="flex flex-wrap justify-between items-center gap-3"><h2 className="text-lg font-semibold text-slate-900">Upcoming dates</h2><div className="flex gap-2"><button aria-pressed={!all} className={"rounded-md border px-3 py-2 text-sm "+(!all?"bg-slate-800 text-white":"text-slate-800")} onClick={()=>setAll(false)}>Next 90 days</button><button aria-pressed={all} className={"rounded-md border px-3 py-2 text-sm "+(all?"bg-slate-800 text-white":"text-slate-800")} onClick={()=>setAll(true)}>All known future dates</button></div></div>
+      <CalendarTimeline events={events} reminders={reminders} all={all}/>
+      <p className="mt-5 text-xs text-slate-500">Centre bookings are from the 2026–27 Master Calendar, Issue 7 (19 October 2026), through July 2027. Exact start times and later bookings need confirmation. Website events cover the next 90 days and remain separate; entries for the same meeting can appear from different sources.</p><Link to="/events" className="mt-2 inline-block text-sm text-slate-800 underline">Open website events calendar</Link>
+    </section>
+    <section className={panel}><h2 className="text-lg font-semibold text-slate-900">{editing?"Edit reminder":"Add private reminder"}</h2><p className="mt-1 text-sm text-slate-600">Reminders are saved to your pilot account, not shared with other members or published. They appear here and on your dashboard; no emails or push notifications are sent.</p>
+      <form className="mt-4 grid gap-3" onSubmit={save}><label className="text-sm font-medium text-slate-800">Reminder<input required maxLength={160} className="block w-full border rounded-md px-3 py-2 mt-1" placeholder="e.g. Prepare February summons" value={title} onChange={e=>setTitle(e.target.value)}/></label><div className="grid sm:grid-cols-2 gap-3"><label className="text-sm font-medium text-slate-800">Due date<input required type="date" min="2020-01-01" max="2100-12-31" className="block w-full border rounded-md px-3 py-2 mt-1" value={due} onChange={e=>setDue(e.target.value)}/></label><label className="text-sm font-medium text-slate-800">Category<select className="block w-full border rounded-md px-3 py-2 mt-1 bg-white" value={category} onChange={e=>setCategory(e.target.value as ReminderCategory)}>{reminderCategories.map(x=><option key={x}>{x}</option>)}</select></label></div><div className="flex gap-3"><button disabled={busy||!reminders.value} className="rounded-md bg-amber-200 text-slate-900 px-4 py-3 font-semibold text-sm disabled:opacity-50" type="submit">{busy?"Saving…":editing?"Save changes":"Add reminder"}</button>{editing&&<button type="button" onClick={resetForm} className="rounded-md border px-4 py-3 text-sm text-slate-800">Cancel edit</button>}</div></form>
+      {error&&<p role="alert" className="mt-3 text-sm text-amber-900">{error}</p>}{notice&&<p role="status" className="mt-3 text-sm text-green-800">{notice}</p>}
+    </section>
+    <section className={panel}><div className="flex flex-wrap justify-between items-center gap-3"><h2 className="text-lg font-semibold text-slate-900">My reminders</h2><label className="text-sm text-slate-700">Show<select className="ml-2 border px-3 py-2 rounded-md bg-white" value={filter} onChange={e=>setFilter(e.target.value)}>{["Open","Completed","All"].map(s=><option key={s}>{s}</option>)}</select></label></div>
+      {reminders.error?<p role="alert" className="mt-4 text-amber-900">Reminders could not be loaded; refresh to retry.</p>:!reminders.value?<p className="mt-4">Loading reminders…</p>:<>
+      {!rows.length&&<p className="mt-4 text-sm text-slate-600">No reminders in this view.</p>}
+      <ul className="mt-3 divide-y divide-slate-100">{rows.map(r=><li key={r.id} className="py-3 flex flex-wrap items-center justify-between gap-3"><div><p className="font-medium text-slate-900">{r.title}</p><p className="text-xs text-slate-600">{dateLabel(r.due_date)} · {r.category}{r.completed?" · Completed":r.due_date<today?" · Overdue":""}</p></div><div className="flex gap-2"><button disabled={busy} onClick={()=>{setEditing(r.id);setTitle(r.title);setDue(r.due_date);setCategory(r.category as ReminderCategory);setNotice("");setError("");}} className="rounded-md border px-3 py-2 text-sm text-slate-800">Edit</button><button disabled={busy} onClick={()=>void toggle(r)} className="rounded-md bg-slate-800 text-white px-3 py-2 text-sm disabled:opacity-50">{r.completed?"Reopen":"Mark complete"}</button></div></li>)}</ul></>}
+      <p className="mt-4 text-xs text-slate-500">Birthdays and Masonic anniversaries can be added as dated reminders. Verified member dates and annual recurrence will be added separately; nothing is inferred from account join dates.</p>
+    </section>
+  </>;
+}
+
 function Dashboard() {
   const [view,setView] = useState<View>("Dashboard");
   const [register,setRegister] = useState<Result<RegisterMember[]>>({});
   const [accounts,setAccounts] = useState<Result<Counts>>({});
   const [documents,setDocuments] = useState<Result<Counts>>({});
   const [events,setEvents] = useState<Result<Events>>({});
+  const [reminders,setReminders] = useState<Result<ReminderRow[]>>({});
   const [refresh,setRefresh] = useState(0);
   const [search,setSearch] = useState("");
   const [updated,setUpdated] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
-    setRegister({}); setAccounts({}); setDocuments({}); setEvents({}); setUpdated(null);
+    setRegister({}); setAccounts({}); setDocuments({}); setEvents({}); setReminders({}); setUpdated(null);
     const load = async () => {
       await Promise.all([
         membershipRegister().then(value => { if(active) setRegister({value}); }, () => { if(active) setRegister({error:true}); }),
         accountStats().then(value => { if(active) setAccounts({value}); }, () => { if(active) setAccounts({error:true}); }),
         documentStats().then(value => { if(active) setDocuments({value}); }, () => { if(active) setDocuments({error:true}); }),
         upcomingEvents().then(value => { if(active) setEvents({value}); }, () => { if(active) setEvents({error:true}); }),
+        loadReminders().then(value => {if(active) setReminders({value});}, () => {if(active) setReminders({error:true});}),
       ]);
       if (active) setUpdated(new Intl.DateTimeFormat("en-GB", { hour:"2-digit",minute:"2-digit",timeZone:"Europe/London" }).format(new Date()));
     };
@@ -380,13 +479,10 @@ function Dashboard() {
               <Metric label="Active Lodge members" value={register.error?"Unavailable":activeRows?.length ?? "…"} hint="Imported Lodge register, awaiting review"/>
               <Metric label="Website accounts" value={show(accounts)} hint="Account records, including pending and inactive"/>
               <Metric label="Lodge documents" value={show(documents)} hint="Records in the existing website"/>
-              <Metric label="Upcoming events" value={show(events)} hint="Next 90 days"/>
+              <Metric label="Website events" value={show(events)} hint="Next 90 days · Centre bookings below"/>
             </div>
             <div className="grid xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] gap-5">
-              <section className={panel}><div className="flex items-center justify-between gap-2"><h2 className="text-lg font-semibold">Upcoming calendar</h2><Link to="/events" className="text-sm underline">Full calendar</Link></div>
-                {events.error ? <p className="mt-5 text-amber-800">Calendar unavailable.</p> : !events.value ? <p className="mt-5">Loading calendar…</p> : !events.value.rows.length ? <p className="mt-5 text-slate-500">No upcoming events recorded on the website within 90 days.</p> : <ul className="mt-3 divide-y divide-slate-100">{events.value.rows.map(event => <li key={event.id} className="py-3 flex flex-wrap justify-between gap-2"><div><p className="font-medium">{event.title}</p><p className="text-sm text-slate-500">{event.location || ""}</p></div><time dateTime={event.event_date} className="text-sm text-slate-600">{dateLabel(event.event_date)}</time></li>)}</ul>}
-                {events.value && events.value.total > events.value.rows.length && <p className="text-xs mt-3">Showing first {events.value.rows.length} events.</p>}
-              </section>
+              <section className={panel}><div className="flex items-center justify-between gap-2"><h2 className="text-lg font-semibold text-slate-900">Next 90 days</h2><button onClick={()=>setView("Calendar & reminders")} className="text-sm text-slate-800 underline">Calendar &amp; reminders</button></div><CalendarTimeline events={events} reminders={reminders}/><p className="mt-4 text-xs text-slate-500">Centre bookings, website events and your open reminders.</p></section>
               <section className={panel}><h2 className="text-lg font-semibold">Quick actions</h2><div className="mt-4 grid gap-2"><button className="rounded-md border px-4 py-3 text-left font-semibold" onClick={()=>setView("Membership")}>Open membership register</button><button className="rounded-md bg-amber-200 px-4 py-3 text-left font-semibold text-slate-900 hover:bg-amber-300" onClick={()=>setView("Dining")}>Table plan & dining overview</button><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/documents">Manage documents</Link><Link className="rounded-md bg-slate-800 px-4 py-3 text-white" to="/admin/approvals">Review account approvals</Link><button className="rounded-md border px-4 py-3 text-left" onClick={()=>setView("Reports")}>View reports</button></div></section>
             </div>
             <section className={panel}><div className="flex items-center justify-between gap-2 mb-4"><h2 className="text-lg font-semibold">Lodge tools</h2><button onClick={()=>setView("Tools")} className="underline text-sm">All tools</button></div><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{tools.slice(0,6).map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview; open the existing planner.</p></button>:<ToolCard key={item.label} item={item}/>)}</div></section>
@@ -394,6 +490,7 @@ function Dashboard() {
           {view==="Membership" && <MembershipRegister data={register}/>}
           {view==="Dining" && <Dining refresh={refresh}/>}
           {view==="Lodge of Instruction" && <LoiOverview/>}
+          {view==="Calendar & reminders" && <CalendarOverview events={events} reminders={reminders} onRefresh={()=>setRefresh(n=>n+1)}/>}
           {view==="Reports" && <>
             <div className="flex flex-wrap justify-between items-center gap-3"><p className="text-sm text-slate-600">Read-only reports from the Lodge register and existing website records.</p><button className="bg-slate-800 text-white px-4 py-2 rounded-md text-sm" onClick={downloadSummary} disabled={!updated}>Export summary CSV</button></div>
             <div className="grid md:grid-cols-2 gap-4"><GroupReport title="Website account status" data={accounts}/><GroupReport title="Document categories" data={documents}/></div>
