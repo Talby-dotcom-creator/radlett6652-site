@@ -59,7 +59,7 @@ export function PilotLink() {
 }
 
 
-type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Correspondence" | "Candidate tracker" | "Tools";
+type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Correspondence" | "Candidate tracker" | "Officer succession" | "Tools";
 type RegisterMember = { id: string; full_name: string; masonic_rank: string | null; lodge_office: string | null; membership_status: string };
 type Counts = { total: number; groups: Record<string, number>; complete: boolean };
 type EventRow = { id: string; title: string; event_date: string; location: string | null };
@@ -67,7 +67,7 @@ type Events = { total: number; rows: EventRow[] };
 type Result<T> = { value?: T; error?: boolean };
 const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
 const ink = "#14213d";
-const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Correspondence", "Candidate tracker", "Tools"] as const;
+const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Correspondence", "Candidate tracker", "Officer succession", "Tools"] as const;
 
 function groupRows(values: (string | null)[], total: number): Counts {
   const groups: Record<string, number> = Object.create(null);
@@ -859,6 +859,151 @@ function CandidateTracker({refresh}:{refresh:number}){
  </>;
 }
 
+
+const installationOffices=["Worshipful Master","Immediate Past Master","Senior Warden","Junior Warden","Treasurer","Secretary","Director of Ceremonies","Almoner","Charity Steward","Mentor","Membership Officer","Chaplain","Senior Deacon","Junior Deacon","Assistant Director of Ceremonies","Assistant Secretary","Assistant Almoner","Organist","Inner Guard","Tyler","Steward"];
+type OfficerPlan={installation_year:number;installation_date:string|null;assignments:Record<string,string>;steward_slots:number;created_at:string;updated_at:string};
+type OfficerPlanValues=Pick<OfficerPlan,"installation_year"|"installation_date"|"assignments"|"steward_slots">;
+type OfficerPlanDatabase=Omit<Database,"public">&{public:Omit<Database["public"],"Tables">&{Tables:Database["public"]["Tables"]&{
+ rc_pilot_officer_plans:{Row:OfficerPlan;Insert:OfficerPlanValues;Update:Partial<Omit<OfficerPlanValues,"installation_year">>;Relationships:[]}
+}}};
+const officerPlanClient=supabase as unknown as SupabaseClient<OfficerPlanDatabase>;
+const officeSlot=(office:string,slot:number)=>office+"::"+slot;
+type OfficerSlot={office:string;slot:number;key:string;current:RegisterMember|null};
+function currentOfficeHolders(rows:RegisterMember[]):Map<string,RegisterMember[]>{
+ const groups=new Map<string,RegisterMember[]>();
+ for(const r of rows.filter(v=>v.membership_status==="Active")){
+  for(const office of reportOffices(r)){const key=office.toLowerCase();groups.set(key,[...(groups.get(key)||[]),r]);}
+ }
+ for(const list of groups.values())list.sort((a,b)=>a.full_name.localeCompare(b.full_name,"en-GB"));
+ return groups;
+}
+function installationSlots(rows:RegisterMember[],stewardSlots:number,assignments:Record<string,string>):OfficerSlot[]{
+ const holders=currentOfficeHolders(rows);
+ const offices=[...installationOffices];
+ for(const r of rows.filter(r=>r.membership_status==="Active"))for(const name of reportOffices(r))if(!offices.some(v=>v.toLowerCase()===name.toLowerCase()))offices.push(name);
+ // Keep saved positions visible even if a later register changes.
+ for(const key of Object.keys(assignments)){
+  const pos=key.lastIndexOf("::"),name=pos<0?"":key.slice(0,pos);
+  if(name&&!offices.includes(name))offices.push(name);
+ }
+ return offices.flatMap(office=>{
+  const current=holders.get(office.toLowerCase())||[];
+  const savedSlots=Object.keys(assignments).filter(k=>k.startsWith(office+"::")).map(k=>Number(k.slice(office.length+2))).filter(n=>Number.isInteger(n)&&n>=1&&n<=20);
+  const wanted=Math.min(20,Math.max(office==="Steward"?stewardSlots:1,current.length,...savedSlots));
+  return Array.from({length:wanted},(_,i)=>({office,slot:i+1,key:officeSlot(office,i+1),current:current[i]||null}));
+ });
+}
+function officerDraftValidation(year:number,date:string,assignments:Record<string,string>,slots:OfficerSlot[],rows:RegisterMember[]):string{
+ if(date&&(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date||date.slice(0,4)!==String(year)))return "Enter a valid installation date in the selected year.";
+ const active=new Set(rows.filter(r=>r.membership_status==="Active").map(r=>r.id));
+ const byOffice=new Set<string>();
+ for(const slot of slots){
+  const member=assignments[slot.key];if(!member)continue;
+  if(!active.has(member))return "A proposed officer is not in the active register. Review or clear that assignment.";
+  const key=slot.office.toLowerCase()+"::"+member;
+  if(byOffice.has(key))return "The same member is selected more than once for "+slot.office+". Please review.";
+  byOffice.add(key);
+ }
+ return "";
+}
+async function loadOfficerPlan(year:number):Promise<OfficerPlan|null>{
+ const {data,error}=await officerPlanClient.from("rc_pilot_officer_plans").select("*").eq("installation_year",year).maybeSingle();
+ if(error)throw Error("Plan unavailable");
+ if(data&&(!data.assignments||Array.isArray(data.assignments)||typeof data.assignments!=="object"||Object.entries(data.assignments).some(([k,v])=>!/^.{1,150}::(?:[1-9]|1[0-9]|20)$/.test(k)||typeof v!=="string"||!v)))throw Error("Saved plan needs review");
+ return data;
+}
+
+
+function OfficerSuccession({register,refresh}:{register:Result<RegisterMember[]>;refresh:number}){
+ const currentDay=londonDay();
+ const defaultYear=Number(currentDay.slice(0,4))+(currentDay.slice(5,7)==="12"?1:0);
+ const [year,setYear]=useState(defaultYear);
+ const [saved,setSaved]=useState<OfficerPlan|null>(null);
+ const [status,setStatus]=useState<"loading"|"ready"|"error">("loading");
+ const [date,setDate]=useState("");
+ const [assignments,setAssignments]=useState<Record<string,string>>({});
+ const [stewardSlots,setStewardSlots]=useState(6);
+ const [dirty,setDirty]=useState(false);
+ const [busy,setBusy]=useState(false);
+ const [error,setError]=useState("");
+ const [notice,setNotice]=useState("");
+ const [reload,setReload]=useState(0);
+ const rows=register.value||[];
+ const active=rows.filter(r=>r.membership_status==="Active").sort((a,b)=>a.full_name.localeCompare(b.full_name,"en-GB"));
+ const ready=status==="ready"&&!!register.value&&!register.error;
+ const slots=installationSlots(rows,stewardSlots,assignments);
+ const assigned=slots.filter(s=>!!assignments[s.key]);
+ const multiples=active.filter(r=>assigned.filter(s=>assignments[s.key]===r.id).length>1);
+ const validation=officerDraftValidation(year,date,assignments,slots,rows);
+ const controls="w-full min-w-[185px] rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900";
+ const button="rounded-md bg-slate-800 text-white px-4 py-2 text-sm font-semibold hover:bg-slate-700 disabled:opacity-40";
+ useEffect(()=>{
+  let live=true;setStatus("loading");setSaved(null);setDirty(false);setError("");setNotice("");
+  void loadOfficerPlan(year).then(p=>{if(!live)return;setSaved(p);setDate(p?.installation_date||"");setAssignments(p?.assignments||{});setStewardSlots(p?.steward_slots??6);setStatus("ready");},()=>{if(live)setStatus("error");});
+  return ()=>{live=false;};
+ },[year,refresh,reload]);
+ function changed(){setDirty(true);setError("");setNotice("");}
+ function choose(key:string,id:string){setAssignments(prev=>{const next={...prev};if(id)next[key]=id;else delete next[key];return next;});changed();}
+ function copyCurrent(){
+  if(!ready||assigned.length)return;
+  const copied:Record<string,string>={};
+  slots.forEach(s=>{if(s.current)copied[s.key]=s.current.id;});
+  setAssignments(copied);changed();
+ }
+ function discard(){setReload(n=>n+1);}
+ async function save(){
+  if(!ready||busy||!dirty)return;
+  if(validation){setError(validation);return;}
+  setBusy(true);setError("");setNotice("");
+  const values={installation_date:date||null,assignments,steward_slots:stewardSlots};
+  try{
+   const result=saved?await officerPlanClient.from("rc_pilot_officer_plans").update(values).eq("installation_year",year).eq("updated_at",saved.updated_at).select("*").single():
+    await officerPlanClient.from("rc_pilot_officer_plans").insert({installation_year:year,...values}).select("*").single();
+   if(result.error||!result.data)throw Error("Save failed");
+   setSaved(result.data);setDirty(false);setNotice("Installation draft saved.");
+  }catch{setError("Could not save. Check access; another officer may have saved this year’s plan. Reload the saved plan before making further changes.");}
+  finally{setBusy(false);}
+ }
+ function exportDraft(){
+  if(!ready||validation)return;
+  downloadReport([["DRAFT – proposed installation plan",String(year),date||"Date not confirmed"],
+  ["Office","Slot","Current recorded officer","Proposed officer"],
+  ...slots.map(s=>[s.office,s.slot,s.current?.full_name||"Not recorded",rows.find(r=>r.id===assignments[s.key])?.full_name||"Not planned"])],"radlett-installation-draft-"+year+".csv");
+ }
+ const currentStewards=(currentOfficeHolders(rows).get("steward")||[]).length;
+ const minimumStewards=Math.max(currentStewards,...Object.keys(assignments).filter(k=>k.startsWith("Steward::")).map(k=>Number(k.slice(9))).filter(Number.isFinite),0);
+ return <>
+  <section className={panel}><div className="flex flex-wrap justify-between gap-3 items-start"><div><h3 className="text-lg font-semibold text-slate-900">Annual installation plan</h3><p className="mt-1 text-sm text-slate-600">Compare the officers recorded in the December 2026 Lodge register with the proposed officers for a future installation. All proposals are drafts, not appointments or elections.</p></div><button className={button} disabled={!ready||!!validation} onClick={exportDraft}>Export draft CSV</button></div>
+   <div className="mt-4 grid sm:grid-cols-2 gap-3">
+    <label className="text-sm font-medium text-slate-800">Installation year<select className={controls+" block mt-1"} value={year} disabled={dirty||busy} onChange={e=>setYear(Number(e.target.value))}>{Array.from({length:81},(_,i)=>2020+i).map(y=><option key={y}>{y}</option>)}</select></label>
+    <label className="text-sm font-medium text-slate-800">Installation date (optional)<input type="date" min={year+"-01-01"} max={year+"-12-31"} className={controls+" block mt-1"} value={date} disabled={!ready||busy} onChange={e=>{setDate(e.target.value);changed();}}/></label>
+   </div>
+   <div className="mt-4 flex flex-wrap items-center gap-2"><button className="rounded-md bg-amber-200 text-slate-900 px-4 py-3 text-sm font-semibold hover:bg-amber-300 disabled:opacity-40" disabled={!ready||busy||!dirty||!!validation} onClick={()=>void save()}>{busy?"Saving…":"Save draft"}</button>
+    <button className="rounded-md border px-4 py-2 text-sm text-slate-800 disabled:opacity-40" disabled={!dirty||busy} onClick={discard}>Discard unsaved changes</button>
+    <button className="rounded-md border px-4 py-2 text-sm text-slate-800 disabled:opacity-40" disabled={!ready||busy||assigned.length>0} onClick={copyCurrent}>Copy current officers as starting point</button>
+    <span role="status" className="text-xs text-slate-600">{dirty?"Unsaved changes · save before leaving or changing year":status==="error"?"Saved plan unavailable":status==="loading"?"Loading saved draft…":saved?"Saved draft for "+year:"New draft – not saved"}</span>
+   </div>
+   {error&&<p role="alert" className="mt-3 text-sm text-amber-900">{error}</p>}{notice&&<p role="status" className="mt-3 text-sm text-green-800">{notice}</p>}{dirty&&validation&&<p role="alert" className="mt-3 text-sm text-amber-900">{validation}</p>}
+  </section>
+  {status==="error"||register.error?<p role="alert" className="rounded-lg bg-amber-50 border border-amber-200 p-4 text-sm text-amber-900">The register or saved plan could not be loaded. Refresh to retry.</p>:!ready?<p className={panel}>Loading the officer register…</p>:<>
+   <div className="grid sm:grid-cols-3 gap-3">
+    <Metric label="Planning positions" value={slots.length} hint="Includes optional offices"/>
+    <Metric label="Proposed positions" value={assigned.length} hint="Draft assignments only"/>
+    <Metric label="Not yet planned" value={slots.length-assigned.length} hint="Not a vacancy assessment"/>
+   </div>
+   <section className={panel}><div className="flex flex-wrap justify-between gap-3 items-center"><div><h3 className="text-lg font-semibold text-slate-900">Officer succession</h3><p className="mt-1 text-sm text-slate-600">Select proposed officers from the active register. No names are selected automatically.</p></div><label className="text-sm text-slate-800">Steward planning positions<select value={Math.max(stewardSlots,minimumStewards)} disabled={busy} className="ml-2 border rounded-md px-2 py-2 bg-white text-slate-900" onChange={e=>{setStewardSlots(Number(e.target.value));changed();}}>{Array.from({length:21},(_,i)=>i).filter(n=>n>=minimumStewards).map(n=><option key={n}>{n}</option>)}</select></label></div>
+    {multiples.length>0&&<p className="mt-3 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Review members proposed for multiple offices: {multiples.map(r=>r.full_name).join(", ")}. Multiple office assignments are not automatically prohibited.</p>}
+    <div className="mt-4 overflow-x-auto"><table className="w-full text-sm text-left"><thead className="bg-slate-100 text-slate-900"><tr>{["Office","Current recorded officer","Proposed officer","Plan status"].map(v=><th key={v} scope="col" className="px-3 py-3">{v}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 text-slate-800">{slots.map(s=>{
+     const id=assignments[s.key]||"",person=active.find(r=>r.id===id),same=!!id&&id===s.current?.id;
+     const label=s.office==="Steward"||slots.filter(v=>v.office===s.office).length>1?s.office+" "+s.slot:s.office;
+     return <tr key={s.key}><th scope="row" className="px-3 py-3 font-semibold">{label}</th><td className="px-3 py-3">{s.current?.full_name||"Not recorded"}</td><td className="px-3 py-3"><select aria-label={"Proposed "+label} className={controls} value={id} disabled={busy} onChange={e=>choose(s.key,e.target.value)}><option value="">Not planned</option>{id&&!person&&<option value={id}>Unavailable member – review</option>}{active.map(r=><option key={r.id} value={r.id}>{r.full_name}</option>)}</select></td><td className="px-3 py-3 text-xs">{id&&!person?"Review":!id?"Not planned":same?"Proposed to continue":"Proposed change"}</td></tr>;
+    })}</tbody></table></div>
+    <p className="mt-4 text-xs text-slate-500">The current register is a historical snapshot, not a definitive officer roll. Optional positions with no recorded holder are not necessarily vacancies. The Steward rows are planning positions, not official precedence. Saving or exporting a draft never changes current office records, the website, or access permissions.</p>
+   </section>
+  </>}
+ </>;
+}
+
 function Dashboard() {
   const [view,setView] = useState<View>("Dashboard");
   const [candidateAllowed,setCandidateAllowed]=useState(false);
@@ -936,8 +1081,9 @@ function Dashboard() {
           {view==="Calendar & reminders" && <CalendarOverview events={events} reminders={reminders} onRefresh={()=>setRefresh(n=>n+1)}/>}
           {view==="Reports" && <ReportsOverview register={register} accounts={accounts} documents={documents} onNavigate={setView} onSummary={downloadSummary} updated={updated}/>}
           {view==="Correspondence" && <Correspondence onNavigate={setView}/>}
+          {view==="Officer succession" && <OfficerSuccession register={register} refresh={refresh}/>}
           {view==="Candidate tracker" && (candidateAllowed?<CandidateTracker refresh={refresh}/>:<p role="status" className={panel}>Candidate access could not be verified. Refresh or return to the dashboard.</p>)}
-          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Candidate tracker"?<button key={item.label} onClick={()=>setView("Candidate tracker")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Candidate tracker</h3><p className="text-sm mt-2 text-slate-600">Private candidate register and follow-up actions.</p></button>:item.label==="Lodge correspondence"?<button key={item.label} onClick={()=>setView("Correspondence")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge correspondence</h3><p className="text-sm mt-2 text-slate-600">Prepare and review notices, reminders and letters.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
+          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Officer succession"?<button key={item.label} onClick={()=>setView("Officer succession")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Officer succession</h3><p className="text-sm mt-2 text-slate-600">Prepare and save annual installation draft plans.</p></button>:item.label==="Candidate tracker"?<button key={item.label} onClick={()=>setView("Candidate tracker")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Candidate tracker</h3><p className="text-sm mt-2 text-slate-600">Private candidate register and follow-up actions.</p></button>:item.label==="Lodge correspondence"?<button key={item.label} onClick={()=>setView("Correspondence")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge correspondence</h3><p className="text-sm mt-2 text-slate-600">Prepare and review notices, reminders and letters.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
           <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. The dining overview is live and read-only. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
         </div>
       </div>
