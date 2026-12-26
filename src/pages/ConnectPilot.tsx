@@ -1011,8 +1011,13 @@ type MemberQuestionKind="short"|"long"|"choice";
 type MemberQuestion={id:string;label:string;kind:MemberQuestionKind;required:boolean;options:string[]};
 type MemberFormFields={template:FormTemplate;title:string;instructions:string;due_date:string|null;questions:MemberQuestion[];archived:boolean};
 type MemberFormRow=MemberFormFields&{id:string;created_at:string;updated_at:string};
+type FormInvite={id:string;draft_id:string;draft_version:string;recipient_id:string;title:string;instructions:string;due_date:string|null;questions:MemberQuestion[];published_at:string;closed:boolean};
+type FormResponse={invite_id:string;recipient_id:string;answers:Record<string,string>;submitted_at:string};
+type FormRecipient={user_id:string;full_name:string;status:string;needs_password_reset:boolean|null};
 type MemberFormDatabase=Omit<Database,"public">&{public:Omit<Database["public"],"Tables">&{Tables:Database["public"]["Tables"]&{
- rc_pilot_form_drafts:{Row:MemberFormRow;Insert:MemberFormFields;Update:Partial<MemberFormFields>;Relationships:[]}
+ rc_pilot_form_drafts:{Row:MemberFormRow;Insert:MemberFormFields;Update:Partial<MemberFormFields>;Relationships:[]};
+ rc_pilot_form_invites:{Row:FormInvite;Insert:Pick<FormInvite,'draft_id'|'draft_version'|'recipient_id'>;Update:Pick<FormInvite,'closed'>;Relationships:[]};
+ rc_pilot_form_responses:{Row:FormResponse;Insert:Pick<FormResponse,'invite_id'|'answers'>;Update:never;Relationships:[]}
 }}};
 const formClient=supabase as unknown as SupabaseClient<MemberFormDatabase>;
 function formQuestion(id:string,label:string,kind:MemberQuestionKind,required:boolean,options:string[]=[]):MemberQuestion{return {id,label,kind,required,options};}
@@ -1086,10 +1091,125 @@ function MemberFormPreview({form}:{form:MemberFormFields}){
     <div className="flex flex-wrap gap-2"><button type="submit" className="rounded-md bg-amber-200 px-4 py-3 text-sm font-semibold text-slate-900 hover:bg-amber-300">Test submit</button><button type="button" className="rounded-md border px-3 py-2 text-sm text-slate-800" onClick={()=>{setAnswers({});setNotice("");setComplete(false);}}>Clear answers</button></div>
    </form>
    {notice&&<p role="status" className={"mt-4 rounded-md border p-3 text-sm "+(complete?"bg-green-50 border-green-200 text-green-900":"bg-amber-50 border-amber-200 text-amber-900")}>{notice}</p>}
-   <p className="mt-4 text-xs text-slate-500">This is a preview for the administrator. Nothing is published to the Members' Area and no answers are retained.</p>
+   <p className="mt-4 text-xs text-slate-500">This is a practice preview. Nothing from this preview is published or retained.</p>
   </div>
  </section>;
 }
+
+const formAction="rounded-md bg-slate-800 text-white px-4 py-2 text-sm font-semibold hover:bg-slate-700 disabled:opacity-40";
+const formInput="block w-full rounded-md border border-slate-300 bg-white text-slate-900 px-3 py-2 mt-1";
+function inviteStatus(invite:FormInvite,response?:FormResponse){
+ return response?"Replied":invite.closed?"Closed":invite.due_date&&invite.due_date<londonDay()?"Deadline passed":"Awaiting reply";
+}
+async function formInboxData(id?:string){
+ let iq=formClient.from("rc_pilot_form_invites").select("*",{count:"exact"}).order("published_at",{ascending:false}).limit(1000);
+ let rq=formClient.from("rc_pilot_form_responses").select("*",{count:"exact"}).limit(1000);
+ if(id){iq=iq.eq("recipient_id",id);rq=rq.eq("recipient_id",id);}
+ const [i,r]=await Promise.all([iq,rq]);
+ if(i.error||r.error||i.count!==(i.data||[]).length||r.count!==(r.data||[]).length)throw Error("Forms unavailable");
+ return {invites:i.data||[],responses:r.data||[]};
+}
+function FormReply({invite,response,onSent}:{invite:FormInvite;response?:FormResponse;onSent:()=>void}){
+ const [answers,setAnswers]=useState<Record<string,string>>({});
+ const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");
+ const closed=invite.closed||!!(invite.due_date&&invite.due_date<londonDay());
+ const values=response?.answers||answers;
+ const update=(id:string,value:string)=>{setAnswers(prev=>({...prev,[id]:value}));setNotice("");};
+ async function submit(e:React.FormEvent){
+  e.preventDefault();if(busy||closed||response)return;
+  if(!previewComplete(invite.questions,answers)){setNotice("Please complete every required question.");return;}
+  setBusy(true);setNotice("");
+  try{
+   const cleaned=Object.fromEntries(invite.questions.map(q=>[q.id,(answers[q.id]||"").trim()]));
+   const {error}=await formClient.from("rc_pilot_form_responses").insert({invite_id:invite.id,answers:cleaned});
+   if(error)throw Error("Submission failed");
+   onSent();
+  }catch{setNotice("Your reply could not be saved. The form may have closed or already been answered. Refresh before trying again.");}
+  finally{setBusy(false);}
+ }
+ return <article className="rounded-lg border border-slate-200 p-4">
+ <div className="flex flex-wrap justify-between gap-2"><h4 className="text-lg font-semibold text-slate-900">{invite.title}</h4><span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-900">{inviteStatus(invite,response)}</span></div>
+ {invite.instructions&&<p className="mt-2 text-sm whitespace-pre-wrap text-slate-700">{invite.instructions}</p>}
+ {invite.due_date&&<p className="mt-2 text-sm text-slate-700">Reply by {dateLabel(invite.due_date)}</p>}
+ {response?<div className="mt-4 space-y-2"><p className="text-sm font-semibold text-green-800">Your reply has been received.</p>{invite.questions.map(q=><div key={q.id} className="text-sm text-slate-800"><strong>{q.label}</strong><p className="whitespace-pre-wrap break-words">{values[q.id]||"No answer"}</p></div>)}</div>:closed?<p className="mt-3 text-sm text-slate-700">This form is no longer accepting replies.</p>:<form className="mt-4 space-y-4" onSubmit={submit}>
+ {invite.questions.map(q=><fieldset disabled={busy} key={q.id}><legend className="text-sm font-semibold text-slate-900">{q.label}{q.required?" *":""}</legend>
+ {q.kind==="choice"?<div className="mt-2 space-y-2">{q.options.map(v=><label key={v} className="flex items-center gap-2 text-sm text-slate-800"><input type="radio" name={invite.id+q.id} required={q.required} checked={values[q.id]===v} onChange={()=>update(q.id,v)}/>{v}</label>)}</div>:q.kind==="long"?<textarea className={formInput} rows={3} aria-label={q.label} maxLength={1000} required={q.required} value={values[q.id]||""} onChange={e=>update(q.id,e.target.value)}/>:<input className={formInput} aria-label={q.label} maxLength={160} required={q.required} value={values[q.id]||""} onChange={e=>update(q.id,e.target.value)}/>}
+ </fieldset>)}
+ <p className="text-xs text-slate-600">Your named reply will be available to authorised Lodge officers. You can submit once; contact the Secretary if you need to correct it.</p>
+ <button disabled={busy} className={formAction} type="submit">{busy?"Submitting…":"Submit reply"}</button>
+ {notice&&<p role="alert" className="text-sm text-amber-900">{notice}</p>}
+ </form>}
+ </article>;
+}
+export function MemberFormsInbox(){
+ const {user,profile,loading,needsPasswordReset}=useAuth();
+ const id=!loading&&!needsPasswordReset&&profile?.status==="active"?user?.id:undefined;
+ const [data,setData]=useState<Result<{invites:FormInvite[];responses:FormResponse[]}>>({});
+ const [reload,setReload]=useState(0);
+ const [owner,setOwner]=useState("");
+ useEffect(()=>{let live=true;setData({});setOwner("");if(id)void formInboxData(id).then(value=>{if(live){setData({value});setOwner(id);}},()=>{if(live){setData({error:true});setOwner(id);}});return()=>{live=false;};},[id,reload]);
+ if(!id||owner!==id||(!data.error&&!data.value?.invites.length))return null;
+ const byId=new Map(data.value?.responses.map(r=>[r.invite_id,r]));
+ return <section className="mb-6 rounded-xl border border-slate-200 bg-white p-5 shadow-sm"><div className="flex justify-between items-center gap-3"><h3 className="text-xl font-semibold text-slate-900">Forms for you</h3><button className="rounded-md border px-3 py-2 text-sm text-slate-800" onClick={()=>setReload(v=>v+1)}>Refresh</button></div>
+ {data.error?<p role="alert" className="mt-3 text-sm text-amber-900">Your forms could not be loaded. Refresh to retry.</p>:<div className="mt-4 space-y-4">{data.value?.invites.map(invite=><FormReply key={invite.id} invite={invite} response={byId.get(invite.id)} onSent={()=>setReload(v=>v+1)}/>)}</div>}</section>;
+}
+function FormPublishing({drafts,refresh,dirty}:{drafts:MemberFormRow[];refresh:number;dirty:boolean}){
+ const [data,setData]=useState<Result<{invites:FormInvite[];responses:FormResponse[];recipients:FormRecipient[]}>>({});
+ const [reload,setReload]=useState(0);const [draftId,setDraftId]=useState("");
+ const [selected,setSelected]=useState<string[]>([]);const [confirmed,setConfirmed]=useState(false);
+ const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");const [error,setError]=useState("");
+ const [group,setGroup]=useState("");
+ useEffect(()=>{let live=true;setData({});void Promise.all([formInboxData(),formClient.from("member_profiles").select("user_id,full_name,status,needs_password_reset",{count:"exact"}).eq("status","active").order("full_name").limit(1000)]).then(([forms,m])=>{
+  if(m.error||m.count!==(m.data||[]).length)throw Error("Recipients unavailable");
+  const unique=new Map<string,FormRecipient>();for(const row of m.data||[]){if(row.user_id&&!row.needs_password_reset)unique.set(row.user_id,{...row,user_id:row.user_id,full_name:row.full_name||"Unnamed account"});}
+  if(live)setData({value:{...forms,recipients:[...unique.values()]}});
+ }).catch(()=>{if(live)setData({error:true});});return()=>{live=false;};},[refresh,reload]);
+ const draft=drafts.find(r=>r.id===draftId&&!r.archived);
+ useEffect(()=>{setConfirmed(false);setSelected([]);},[draft?.id,draft?.updated_at]);
+ const all=data.value;const invites=all?.invites||[];const responses=new Map(all?.responses.map(r=>[r.invite_id,r]));
+ const recipients=all?.recipients||[];const names=new Map(recipients.map(r=>[r.user_id,r.full_name]));
+ const already=new Set(invites.filter(i=>i.draft_id===draft?.id&&i.draft_version===draft?.updated_at).map(i=>i.recipient_id));
+ const eligible=selected.filter(id=>recipients.some(r=>r.user_id===id)&&!already.has(id));
+ const groups=new Map<string,FormInvite[]>();for(const i of invites){const key=i.draft_id+"|"+i.draft_version;groups.set(key,[...(groups.get(key)||[]),i]);}
+ const shown=groups.get(group)||[];
+ async function publish(){
+  if(!draft||!confirmed||dirty||!all||busy||!eligible.length)return;
+  if(draft.due_date&&draft.due_date<londonDay()){setError("Choose a future or current closing date before publishing.");return;}
+  setBusy(true);setError("");setNotice("");
+  try{
+   validatedForm(draft);
+   const {error}=await formClient.from("rc_pilot_form_invites").insert(eligible.map(recipient_id=>({draft_id:draft.id,draft_version:draft.updated_at,recipient_id})));
+   if(error)throw Error("Publish failed");
+   setNotice("Published to "+eligible.length+" selected account(s). No email was sent.");setSelected([]);setConfirmed(false);setGroup(draft.id+"|"+draft.updated_at);setReload(v=>v+1);
+  }catch{setError("Could not publish. Refresh and check the saved draft and selected recipients.");}finally{setBusy(false);}
+ }
+ async function close(invite:FormInvite){
+  if(busy)return;setBusy(true);setNotice("");setError("");
+  try{const {error,data}=await formClient.from("rc_pilot_form_invites").update({closed:true}).eq("id",invite.id).eq("closed",false).select("id").single();if(error||!data)throw Error("Close failed");setNotice("Form closed for this recipient.");setReload(v=>v+1);}catch{setError("Could not close the form. Refresh and retry.");}finally{setBusy(false);}
+ }
+ function exportReplies(){
+  if(!shown.length)return;
+  downloadReport([["Recipient","Status","Submitted at",...shown[0].questions.map(q=>q.label)],...shown.map(i=>{const r=responses.get(i.id);return [names.get(i.recipient_id)||"Account "+i.recipient_id,inviteStatus(i,r),r?.submitted_at||"",...i.questions.map(q=>r?.answers[q.id]||"")];})],"radlett-form-responses.csv");
+ }
+ return <section className={panel}><h3 className="text-lg font-semibold text-slate-900">Publish &amp; collect replies</h3>
+ <p className="mt-1 text-sm text-slate-700">Choose a saved draft and individual active website accounts. The saved version is copied to each selected member’s private Members’ Area. Editing the draft later will not alter published questions. No emails are sent.</p>
+ {data.error?<p role="alert" className="mt-4 text-sm text-amber-900">Publishing and replies unavailable. Refresh to retry.</p>:!all?<p className="mt-4 text-sm text-slate-600">Loading publishing tools…</p>:<>
+ <div className="mt-4 grid sm:grid-cols-3 gap-3"><Metric label="Published versions" value={groups.size} hint="Saved snapshots"/><Metric label="Assigned forms" value={invites.length} hint="Individual recipients"/><Metric label="Replies" value={responses.size} hint="Named submissions"/></div>
+ <div className="mt-5 grid lg:grid-cols-2 gap-5">
+ <div><label className="text-sm font-semibold text-slate-900">Saved draft<select disabled={busy||dirty} className={formInput} value={draftId} onChange={e=>{setDraftId(e.target.value);setSelected([]);setConfirmed(false);}}><option value="">Choose a draft</option>{drafts.filter(d=>!d.archived).map(d=><option key={d.id} value={d.id}>{d.title}</option>)}</select></label>
+ {draft&&<><p className="mt-3 text-sm font-medium text-slate-900">Select recipients ({eligible.length})</p><div className="mt-2 max-h-64 overflow-auto rounded-md border border-slate-200 p-2 space-y-1">{recipients.map(r=><label key={r.user_id} className="flex gap-2 items-center p-2 text-sm text-slate-800"><input type="checkbox" disabled={busy||dirty||already.has(r.user_id)} checked={already.has(r.user_id)||selected.includes(r.user_id)} onChange={e=>{setSelected(prev=>e.target.checked?[...prev,r.user_id]:prev.filter(id=>id!==r.user_id));setConfirmed(false);}}/>{r.full_name}{already.has(r.user_id)&&<span className="text-xs text-slate-500">Already assigned</span>}</label>)}</div>
+ <label className="mt-3 flex gap-2 text-sm text-slate-800"><input type="checkbox" disabled={!eligible.length||busy||dirty} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>I have reviewed this draft and selected recipients and want to publish it to their Members’ Area.</label><button className={formAction+" mt-3"} disabled={!confirmed||!eligible.length||busy||dirty} onClick={()=>void publish()}>Publish to {eligible.length} selected account(s)</button></>}
+ {dirty&&<p className="mt-2 text-xs text-amber-900">Save or discard edits before publishing.</p>}
+ </div>
+ <div><h4 className="font-semibold text-slate-900">Response tracker</h4><select aria-label="Published form" className={formInput} value={group} onChange={e=>setGroup(e.target.value)}><option value="">Choose a published version</option>{Array.from(groups.entries()).map(([key,list])=><option key={key} value={key}>{list[0].title} · {new Date(list[0].published_at).toLocaleString("en-GB",{timeZone:"Europe/London"})}</option>)}</select>
+ {shown.length>0&&<><p className="mt-3 text-sm text-slate-700">{shown.filter(i=>responses.has(i.id)).length} of {shown.length} replied.</p><div className="mt-2 space-y-2">{shown[0].questions.filter(q=>q.kind==="choice").map(q=><div key={q.id} className="rounded-md border p-3 text-sm text-slate-800"><strong>{q.label}</strong>{q.options.map(v=><div key={v} className="flex justify-between"><span>{v}</span><span>{shown.filter(i=>responses.get(i.id)?.answers[q.id]===v).length}</span></div>)}</div>)}</div><button className={formAction+" mt-3"} onClick={exportReplies}>Export responses CSV</button><div className="mt-3 space-y-2">{shown.map(i=><details key={i.id} className="rounded-md border p-3 text-sm text-slate-800"><summary className="cursor-pointer font-medium">{names.get(i.recipient_id)||"Account "+i.recipient_id} · {inviteStatus(i,responses.get(i.id))}</summary>{responses.has(i.id)?i.questions.map(q=><div key={q.id} className="mt-2"><strong>{q.label}</strong><p className="whitespace-pre-wrap break-words">{responses.get(i.id)?.answers[q.id]||"No answer"}</p></div>):<p className="mt-2 text-slate-600">No reply recorded.</p>}{!i.closed&&!responses.has(i.id)&&<button disabled={busy} className="mt-3 rounded-md border px-3 py-2 text-sm" onClick={()=>void close(i)}>Close for this recipient</button>}</details>)}</div></>}
+ </div></div>
+ </>}
+ {notice&&<p role="status" className="mt-3 text-sm text-green-800">{notice}</p>}{error&&<p role="alert" className="mt-3 text-sm text-amber-900">{error}</p>}
+ <p className="mt-4 text-xs text-slate-600">Responses are for review only. No automatic changes to membership, dining, or accounts.</p>
+ </section>;
+}
+
 function MemberForms({refresh}:{refresh:number}){
  const [data,setData]=useState<Result<MemberFormRow[]>>({});
  const [reload,setReload]=useState(0);
@@ -1136,8 +1256,8 @@ function MemberForms({refresh}:{refresh:number}){
   finally{setBusy(false);}
  }
  return <>
-  <section className={panel}><div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="text-lg font-semibold text-slate-900">Member Forms</h3><p className="mt-1 text-sm text-slate-600">Prepare questionnaires, attendance requests and member detail checks. This pilot is a draft and preview area only.</p></div><span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900">Draft only · Not published</span></div>
-    <div className="mt-4 grid sm:grid-cols-3 gap-3"><Metric label="Current drafts" value={data.error?"Unavailable":data.value?rows.filter(r=>!r.archived).length:"…"} hint="Private forms ready for review"/><Metric label="Published forms" value="Not enabled" hint="Members cannot access drafts"/><Metric label="Member responses" value="Not enabled" hint="Preview answers are never stored"/></div>
+  <section className={panel}><div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="text-lg font-semibold text-slate-900">Member Forms</h3><p className="mt-1 text-sm text-slate-600">Prepare questionnaires, attendance requests and member detail checks. Prepare private drafts, publish to selected Members’ Area accounts and track replies.</p></div><span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900">Private pilot</span></div>
+    <div className="mt-4 grid sm:grid-cols-3 gap-3"><Metric label="Current drafts" value={data.error?"Unavailable":data.value?rows.filter(r=>!r.archived).length:"…"} hint="Private forms ready for review"/><Metric label="Publishing" value="Selected accounts" hint="Nothing publishes automatically"/><Metric label="Practice replies" value="Not retained" hint="Preview answers are never stored"/></div>
   </section>
   <section className={panel}><div className="flex flex-wrap items-end gap-3"><label className="text-sm font-medium text-slate-800 flex-1 min-w-[200px]">Choose a template<select className={input} value={template} disabled={busy} onChange={e=>setTemplate(e.target.value as FormTemplate)}>{formTemplates.map(t=><option key={t}>{t}</option>)}</select></label><button className={button} disabled={busy||dirty} onClick={start}>Start new draft</button></div><p className="mt-2 text-xs text-slate-500">{dirty?"Save or discard unsaved changes before opening another draft.":"Select a template to start a new form. You can change every question."}</p></section>
   {data.error&&<p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Saved drafts could not be loaded. You can preview the template, but saving is unavailable until you refresh.</p>}
@@ -1162,8 +1282,9 @@ function MemberForms({refresh}:{refresh:number}){
   </div>
   <section className={panel}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-lg font-semibold text-slate-900">Saved drafts</h3><label className="text-sm text-slate-800">Show<select className="ml-2 border rounded-md bg-white px-3 py-2" value={filter} onChange={e=>setFilter(e.target.value)}>{["Current","Archived","All"].map(x=><option key={x}>{x}</option>)}</select></label></div>
     {data.error?<p className="mt-4 text-sm text-amber-900">Drafts unavailable.</p>:!data.value?<p className="mt-4 text-sm text-slate-600">Loading drafts…</p>:!visible.length?<p className="mt-4 text-sm text-slate-600">No saved drafts in this view.</p>:<div className="mt-3 overflow-x-auto"><table className="w-full text-left text-sm"><thead className="bg-slate-100 text-slate-900"><tr>{["Form","Template","Reply deadline","Questions","Status","Actions"].map(x=><th key={x} scope="col" className="px-3 py-3">{x}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 text-slate-800">{visible.map(row=><tr key={row.id}><th scope="row" className="px-3 py-3 font-semibold">{row.title}</th><td className="px-3 py-3">{row.template}</td><td className="px-3 py-3">{row.due_date?dateLabel(row.due_date):"Not set"}</td><td className="px-3 py-3">{row.questions.length}</td><td className="px-3 py-3">{row.archived?"Archived":"Private draft"}</td><td className="px-3 py-3"><div className="flex flex-wrap gap-2"><button disabled={dirty||busy} className="rounded-md border px-3 py-2 text-sm disabled:opacity-40" onClick={()=>open(row)}>Open</button><button disabled={dirty||busy} className="rounded-md border px-3 py-2 text-sm disabled:opacity-40" onClick={()=>void archive(row)}>{row.archived?"Restore":"Archive"}</button></div></td></tr>)}</tbody></table></div>}
-    <p className="mt-4 text-xs text-slate-500">Drafts cannot be published, emailed or accessed by members in this pilot. Member submission, response tracking and approval of changes will be connected separately after review.</p>
+    <p className="mt-4 text-xs text-slate-500">Drafts remain private until you explicitly publish a saved version to selected accounts below.</p>
   </section>
+  <FormPublishing drafts={rows} refresh={refresh+reload} dirty={dirty}/>
  </>;
 }
 
