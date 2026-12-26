@@ -59,7 +59,7 @@ export function PilotLink() {
 }
 
 
-type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Correspondence" | "Candidate tracker" | "Officer succession" | "Tools";
+type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Correspondence" | "Candidate tracker" | "Officer succession" | "Member Forms" | "Tools";
 type RegisterMember = { id: string; full_name: string; masonic_rank: string | null; lodge_office: string | null; membership_status: string };
 type Counts = { total: number; groups: Record<string, number>; complete: boolean };
 type EventRow = { id: string; title: string; event_date: string; location: string | null };
@@ -67,7 +67,7 @@ type Events = { total: number; rows: EventRow[] };
 type Result<T> = { value?: T; error?: boolean };
 const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
 const ink = "#14213d";
-const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Correspondence", "Candidate tracker", "Officer succession", "Tools"] as const;
+const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Correspondence", "Candidate tracker", "Officer succession", "Member Forms", "Tools"] as const;
 
 function groupRows(values: (string | null)[], total: number): Counts {
   const groups: Record<string, number> = Object.create(null);
@@ -134,7 +134,7 @@ const tools: Tool[] = [
   { label: "Treasurer", description: "Subscriptions, cashbook and financial reports." },
   { label: "Lodge of Instruction", description: "Private attendance summary from your local minutes backup." },
   { label: "Lodge correspondence", description: "Prepare and review Lodge notices, reminders and letters." },
-  { label: "Forms", description: "Questionnaires and member detail updates." },
+  { label: "Forms", description: "Prepare private member questionnaires and preview the form." },
   { label: "Candidate tracker", description: "Track enquiries and candidate progression." },
   { label: "Officer succession", description: "Manage appointments and handover." },
 ];
@@ -1004,6 +1004,169 @@ function OfficerSuccession({register,refresh}:{register:Result<RegisterMember[]>
  </>;
 }
 
+
+const formTemplates=["Member details","Meeting attendance","Officer and ritual availability","General questionnaire"] as const;
+type FormTemplate=typeof formTemplates[number];
+type MemberQuestionKind="short"|"long"|"choice";
+type MemberQuestion={id:string;label:string;kind:MemberQuestionKind;required:boolean;options:string[]};
+type MemberFormFields={template:FormTemplate;title:string;instructions:string;due_date:string|null;questions:MemberQuestion[];archived:boolean};
+type MemberFormRow=MemberFormFields&{id:string;created_at:string;updated_at:string};
+type MemberFormDatabase=Omit<Database,"public">&{public:Omit<Database["public"],"Tables">&{Tables:Database["public"]["Tables"]&{
+ rc_pilot_form_drafts:{Row:MemberFormRow;Insert:MemberFormFields;Update:Partial<MemberFormFields>;Relationships:[]}
+}}};
+const formClient=supabase as unknown as SupabaseClient<MemberFormDatabase>;
+function formQuestion(id:string,label:string,kind:MemberQuestionKind,required:boolean,options:string[]=[]):MemberQuestion{return {id,label,kind,required,options};}
+function formFromTemplate(template:FormTemplate):MemberFormFields{
+ if(template==="Member details")return {template,title:"Annual member details check",instructions:"Please confirm whether the Lodge needs to update any of your contact details. Any requested changes will be reviewed by the Secretary.",due_date:null,archived:false,questions:[
+ formQuestion("q1","Are your details unchanged?","choice",true,["Yes, no changes","No, please update my details"]),
+ formQuestion("q2","Preferred contact email (if changed)","short",false),
+ formQuestion("q3","Preferred telephone number (if changed)","short",false)
+ ]};
+ if(template==="Meeting attendance")return {template,title:"Lodge meeting attendance and apologies",instructions:"Please let us know whether you expect to attend the meeting. Dining arrangements are handled separately through the existing Table Plan Generator.",due_date:null,archived:false,questions:[
+ formQuestion("q1","Your meeting attendance","choice",true,["Attending","Apologies","Not yet sure"]),
+ formQuestion("q2","Any additional information for the Secretary","long",false)
+ ]};
+ if(template==="Officer and ritual availability")return {template,title:"Officer and ritual availability",instructions:"Please indicate whether you would be willing to undertake an office or a piece of ritual in the coming Masonic year. This is an expression of availability, not an appointment.",due_date:null,archived:false,questions:[
+ formQuestion("q1","Would you be willing to take on an office or ritual?","choice",true,["Yes","Not at present","Would like to discuss"]),
+ formQuestion("q2","Office or ritual work you would be interested in","long",false),
+ formQuestion("q3","Any availability restrictions","short",false)
+ ]};
+ return {template,title:"Lodge questionnaire",instructions:"Please share your views with the Lodge Secretary.",due_date:null,archived:false,questions:[formQuestion("q1","What would you like us to know?","long",true)]};
+}
+function validatedForm(form:MemberFormFields):MemberFormFields{
+ const title=form.title.trim(),instructions=form.instructions.trim();
+ if(!formTemplates.includes(form.template)||!title||title.length>120||instructions.length>1200)throw Error("Enter a form title (up to 120 characters) and check the instructions.");
+ if(form.due_date&&(!/^\d{4}-\d{2}-\d{2}$/.test(form.due_date)||!Number.isFinite(Date.parse(form.due_date))||new Date(form.due_date).toISOString().slice(0,10)!==form.due_date))throw Error("Choose a valid closing date.");
+ if(!Array.isArray(form.questions)||form.questions.length<1||form.questions.length>12)throw Error("Use between 1 and 12 questions.");
+ const ids=new Set<string>();
+ const questions=form.questions.map((q,i)=>{
+  const label=q.label.trim();
+  if(!q.id||ids.has(q.id)||!label||label.length>160||!["short","long","choice"].includes(q.kind)||typeof q.required!=="boolean")throw Error("Check question "+(i+1)+".");
+  ids.add(q.id);
+  const options=q.kind==="choice"?q.options.map(v=>v.trim()).filter(Boolean):[];
+  if(q.kind==="choice"&&(options.length<2||options.length>8||options.some(v=>v.length>100)||new Set(options.map(v=>v.toLowerCase())).size!==options.length))throw Error("Question "+(i+1)+" needs 2 to 8 distinct options (up to 100 characters each).");
+  return {id:q.id,label,kind:q.kind,required:q.required,options};
+ });
+ return {...form,title,instructions,questions};
+}
+function previewComplete(questions:MemberQuestion[],answers:Record<string,string>):boolean{
+ return questions.every(q=>{
+  const answer=(answers[q.id]||"").trim();
+  return (!q.required||!!answer)&&(q.kind!=="choice"||!answer||q.options.map(v=>v.trim()).includes(answer));
+ });
+}
+async function loadFormDrafts():Promise<MemberFormRow[]>{
+ const {data,count,error}=await formClient.from("rc_pilot_form_drafts").select("*",{count:"exact"}).order("updated_at",{ascending:false}).limit(1000);
+ if(error||count==null||count!==(data||[]).length)throw Error("Drafts unavailable");
+ for(const row of data||[])validatedForm(row);
+ return data||[];
+}
+
+
+function MemberFormPreview({form}:{form:MemberFormFields}){
+ const [answers,setAnswers]=useState<Record<string,string>>({});
+ const [complete,setComplete]=useState(false);
+ const [notice,setNotice]=useState("");
+ const input="block w-full border border-slate-300 rounded-md bg-white text-slate-900 px-3 py-2 mt-1";
+ const update=(id:string,value:string)=>{setAnswers(prev=>({...prev,[id]:value}));setComplete(false);setNotice("");};
+ function submit(e:React.FormEvent){
+  e.preventDefault();if(!previewComplete(form.questions,answers)){setNotice("Please answer all required questions.");return;}
+  setComplete(true);setNotice("Preview completed successfully. No response has been sent or saved.");
+ }
+ return <section className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-sm">
+  <div style={{background:ink}} className="px-5 py-5 text-white"><p className="text-xs text-amber-200 uppercase tracking-wider">Radlett Lodge No. 6652</p><h3 className="mt-2 text-xl font-semibold text-white">Members' Area · Form preview</h3><p className="mt-1 text-xs text-slate-200">Test mode — use fictional answers only.</p></div>
+  <div className="p-5">
+   <h4 className="text-xl font-semibold text-slate-900">{form.title.trim()||"Untitled form"}</h4>
+   {form.instructions&&<p className="mt-2 text-sm text-slate-700 whitespace-pre-wrap">{form.instructions}</p>}
+   {form.due_date&&<p className="mt-3 text-sm font-medium text-slate-700">Reply by {dateLabel(form.due_date)}</p>}
+   <form className="mt-5 space-y-5" onSubmit={submit}>
+    {form.questions.map((q,i)=><fieldset key={q.id} className="min-w-0"><legend className="text-sm font-semibold text-slate-900">{q.label.trim()||"Question "+(i+1)} {q.required&&<span className="text-amber-800">*</span>}</legend>
+     {q.kind==="choice"?<div className="mt-2 space-y-2">{q.options.map(v=>v.trim()).filter(Boolean).map((v,j)=><label className="flex items-start gap-2 rounded-md border border-slate-200 px-3 py-2.5 text-sm text-slate-800" key={j}><input className="mt-0.5" type="radio" name={"preview-"+q.id} value={v} checked={answers[q.id]===v} required={q.required} onChange={()=>update(q.id,v)}/>{v}</label>)}{!q.options.filter(v=>v.trim()).length&&<p className="text-xs text-slate-500">Add answer options in the builder.</p>}</div>:q.kind==="long"?<textarea aria-label={q.label||"Answer"} rows={3} className={input} value={answers[q.id]||""} maxLength={1000} required={q.required} onChange={e=>update(q.id,e.target.value)}/>:<input aria-label={q.label||"Answer"} className={input} value={answers[q.id]||""} maxLength={160} required={q.required} onChange={e=>update(q.id,e.target.value)}/>}
+    </fieldset>)}
+    <div className="flex flex-wrap gap-2"><button type="submit" className="rounded-md bg-amber-200 px-4 py-3 text-sm font-semibold text-slate-900 hover:bg-amber-300">Test submit</button><button type="button" className="rounded-md border px-3 py-2 text-sm text-slate-800" onClick={()=>{setAnswers({});setNotice("");setComplete(false);}}>Clear answers</button></div>
+   </form>
+   {notice&&<p role="status" className={"mt-4 rounded-md border p-3 text-sm "+(complete?"bg-green-50 border-green-200 text-green-900":"bg-amber-50 border-amber-200 text-amber-900")}>{notice}</p>}
+   <p className="mt-4 text-xs text-slate-500">This is a preview for the administrator. Nothing is published to the Members' Area and no answers are retained.</p>
+  </div>
+ </section>;
+}
+function MemberForms({refresh}:{refresh:number}){
+ const [data,setData]=useState<Result<MemberFormRow[]>>({});
+ const [reload,setReload]=useState(0);
+ const [form,setForm]=useState<MemberFormFields>(()=>formFromTemplate("Meeting attendance"));
+ const [template,setTemplate]=useState<FormTemplate>("Meeting attendance");
+ const [editing,setEditing]=useState<MemberFormRow|null>(null);
+ const [dirty,setDirty]=useState(false);
+ const [busy,setBusy]=useState(false);
+ const [filter,setFilter]=useState("Current");
+ const [notice,setNotice]=useState("");
+ const [error,setError]=useState("");
+ useEffect(()=>{let live=true;setData({});void loadFormDrafts().then(value=>{if(live)setData({value});},()=>{if(live)setData({error:true});});return ()=>{live=false;};},[refresh,reload]);
+ const rows=data.value||[];
+ const visible=rows.filter(r=>filter==="All"||(filter==="Archived"?r.archived:!r.archived));
+ const input="block w-full rounded-md border border-slate-300 bg-white text-slate-900 px-3 py-2 mt-1";
+ const button="rounded-md bg-slate-800 text-white px-4 py-2 text-sm font-semibold hover:bg-slate-700 disabled:opacity-40";
+ const update=<K extends keyof MemberFormFields>(key:K,value:MemberFormFields[K])=>{setForm(prev=>({...prev,[key]:value}));setDirty(true);setNotice("");setError("");};
+ function updateQuestion(index:number,change:Partial<MemberQuestion>){update("questions",form.questions.map((q,i)=>i===index?{...q,...change}:q));}
+ function start(){
+  setEditing(null);setForm(formFromTemplate(template));setDirty(true);setNotice("");setError("");
+ }
+ function open(row:MemberFormRow){setEditing(row);setForm(validatedForm(row));setTemplate(row.template);setDirty(false);setNotice("");setError("");}
+ async function save(){
+  if(busy||!data.value)return;
+  let next:MemberFormFields;
+  try{const checked=validatedForm(form);next={template:checked.template,title:checked.title,instructions:checked.instructions,due_date:checked.due_date,questions:checked.questions,archived:checked.archived};}catch(e){setError(e instanceof Error?e.message:"Check the form details.");return;}
+  setBusy(true);setError("");setNotice("");
+  try{
+   const result=editing?await formClient.from("rc_pilot_form_drafts").update(next).eq("id",editing.id).eq("updated_at",editing.updated_at).select("*").single():
+    await formClient.from("rc_pilot_form_drafts").insert(next).select("*").single();
+   if(result.error||!result.data)throw Error("Save failed");
+   setEditing(result.data);setForm(next);setDirty(false);setNotice("Private draft saved. It has not been published.");setReload(v=>v+1);
+  }catch{setError("Could not save. Your access may have changed or another officer may have edited the draft. Refresh and review the latest version.");}
+  finally{setBusy(false);}
+ }
+ async function archive(row:MemberFormRow){
+  if(busy||dirty)return;setBusy(true);setError("");setNotice("");
+  try{
+   const result=await formClient.from("rc_pilot_form_drafts").update({archived:!row.archived}).eq("id",row.id).eq("updated_at",row.updated_at).select("*").single();
+   if(result.error||!result.data)throw Error("Update failed");
+   if(editing?.id===row.id){setEditing(result.data);setForm(validatedForm(result.data));}
+   setNotice(row.archived?"Draft restored.":"Draft archived.");setReload(v=>v+1);
+  }catch{setError("Could not update the draft. Refresh and retry.");}
+  finally{setBusy(false);}
+ }
+ return <>
+  <section className={panel}><div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="text-lg font-semibold text-slate-900">Member Forms</h3><p className="mt-1 text-sm text-slate-600">Prepare questionnaires, attendance requests and member detail checks. This pilot is a draft and preview area only.</p></div><span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900">Draft only · Not published</span></div>
+    <div className="mt-4 grid sm:grid-cols-3 gap-3"><Metric label="Current drafts" value={data.error?"Unavailable":data.value?rows.filter(r=>!r.archived).length:"…"} hint="Private forms ready for review"/><Metric label="Published forms" value="Not enabled" hint="Members cannot access drafts"/><Metric label="Member responses" value="Not enabled" hint="Preview answers are never stored"/></div>
+  </section>
+  <section className={panel}><div className="flex flex-wrap items-end gap-3"><label className="text-sm font-medium text-slate-800 flex-1 min-w-[200px]">Choose a template<select className={input} value={template} disabled={busy} onChange={e=>setTemplate(e.target.value as FormTemplate)}>{formTemplates.map(t=><option key={t}>{t}</option>)}</select></label><button className={button} disabled={busy||dirty} onClick={start}>Start new draft</button></div><p className="mt-2 text-xs text-slate-500">{dirty?"Save or discard unsaved changes before opening another draft.":"Select a template to start a new form. You can change every question."}</p></section>
+  {data.error&&<p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Saved drafts could not be loaded. You can preview the template, but saving is unavailable until you refresh.</p>}
+  <div className="grid xl:grid-cols-2 gap-4 items-start">
+   <section className={panel}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-lg font-semibold text-slate-900">{editing?"Edit saved draft":"Form builder"}</h3><span className="text-xs text-slate-500">{dirty?"Unsaved changes":editing?"Saved draft":"Template preview"}</span></div>
+    <fieldset className="mt-4 space-y-4" disabled={busy}>
+     <label className="block text-sm font-medium text-slate-800">Form title<input className={input} maxLength={120} value={form.title} onChange={e=>update("title",e.target.value)}/></label>
+     <label className="block text-sm font-medium text-slate-800">Instructions<textarea className={input} maxLength={1200} rows={3} value={form.instructions} onChange={e=>update("instructions",e.target.value)}/></label>
+     <label className="block text-sm font-medium text-slate-800">Reply deadline (optional)<input type="date" className={input} value={form.due_date||""} onChange={e=>update("due_date",e.target.value||null)}/></label>
+     <div className="space-y-3">{form.questions.map((q,i)=><div key={q.id} className="rounded-lg border border-slate-200 p-3">
+      <div className="flex flex-wrap justify-between items-center gap-2"><h4 className="text-sm font-semibold text-slate-900">Question {i+1}</h4><button className="text-sm text-slate-700 underline disabled:opacity-40" disabled={form.questions.length===1} onClick={()=>update("questions",form.questions.filter((_,j)=>j!==i))}>Remove</button></div>
+      <label className="block mt-2 text-sm font-medium text-slate-800">Question text<input className={input} maxLength={160} value={q.label} onChange={e=>updateQuestion(i,{label:e.target.value})}/></label>
+      <div className="mt-3 flex flex-wrap gap-3 items-end"><label className="flex-1 min-w-[150px] text-sm font-medium text-slate-800">Answer type<select className={input} value={q.kind} onChange={e=>{const kind=e.target.value as MemberQuestionKind;updateQuestion(i,{kind,options:kind==="choice"?(q.options.length?q.options:["Yes","No"]):[]});}}><option value="short">Short text</option><option value="long">Long text</option><option value="choice">Single choice</option></select></label><label className="flex items-center gap-2 text-sm text-slate-800 py-2"><input type="checkbox" checked={q.required} onChange={e=>updateQuestion(i,{required:e.target.checked})}/>Required</label></div>
+      {q.kind==="choice"&&<label className="block mt-3 text-sm font-medium text-slate-800">Choices (one per line)<textarea className={input} rows={3} value={q.options.join("\n")} onChange={e=>updateQuestion(i,{options:e.target.value.split("\n")})}/></label>}
+     </div>)}</div>
+     <button className="rounded-md border px-3 py-2 text-sm font-semibold text-slate-800 disabled:opacity-40" disabled={form.questions.length>=12} onClick={()=>update("questions",[...form.questions,formQuestion(crypto.randomUUID(),"","short",false)])}>Add question</button>
+    </fieldset>
+    <div className="flex flex-wrap gap-2 mt-5"><button className="rounded-md bg-amber-200 text-slate-900 px-4 py-3 text-sm font-semibold hover:bg-amber-300 disabled:opacity-40" disabled={busy||!data.value||(!dirty&&!!editing)} onClick={()=>void save()}>{busy?"Saving…":"Save private draft"}</button><button className="rounded-md border px-3 py-2 text-sm text-slate-800 disabled:opacity-40" disabled={!dirty||busy} onClick={()=>{if(editing)open(editing);else{setForm(formFromTemplate(template));setDirty(false);setError("");setNotice("");}}}>Discard unsaved changes</button></div>
+    {error&&<p role="alert" className="mt-3 text-sm text-amber-900">{error}</p>}{notice&&<p role="status" className="mt-3 text-sm text-green-800">{notice}</p>}
+   </section>
+   <MemberFormPreview key={JSON.stringify([form.title,form.instructions,form.due_date,form.questions])} form={form}/>
+  </div>
+  <section className={panel}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-lg font-semibold text-slate-900">Saved drafts</h3><label className="text-sm text-slate-800">Show<select className="ml-2 border rounded-md bg-white px-3 py-2" value={filter} onChange={e=>setFilter(e.target.value)}>{["Current","Archived","All"].map(x=><option key={x}>{x}</option>)}</select></label></div>
+    {data.error?<p className="mt-4 text-sm text-amber-900">Drafts unavailable.</p>:!data.value?<p className="mt-4 text-sm text-slate-600">Loading drafts…</p>:!visible.length?<p className="mt-4 text-sm text-slate-600">No saved drafts in this view.</p>:<div className="mt-3 overflow-x-auto"><table className="w-full text-left text-sm"><thead className="bg-slate-100 text-slate-900"><tr>{["Form","Template","Reply deadline","Questions","Status","Actions"].map(x=><th key={x} scope="col" className="px-3 py-3">{x}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 text-slate-800">{visible.map(row=><tr key={row.id}><th scope="row" className="px-3 py-3 font-semibold">{row.title}</th><td className="px-3 py-3">{row.template}</td><td className="px-3 py-3">{row.due_date?dateLabel(row.due_date):"Not set"}</td><td className="px-3 py-3">{row.questions.length}</td><td className="px-3 py-3">{row.archived?"Archived":"Private draft"}</td><td className="px-3 py-3"><div className="flex flex-wrap gap-2"><button disabled={dirty||busy} className="rounded-md border px-3 py-2 text-sm disabled:opacity-40" onClick={()=>open(row)}>Open</button><button disabled={dirty||busy} className="rounded-md border px-3 py-2 text-sm disabled:opacity-40" onClick={()=>void archive(row)}>{row.archived?"Restore":"Archive"}</button></div></td></tr>)}</tbody></table></div>}
+    <p className="mt-4 text-xs text-slate-500">Drafts cannot be published, emailed or accessed by members in this pilot. Member submission, response tracking and approval of changes will be connected separately after review.</p>
+  </section>
+ </>;
+}
+
 function Dashboard() {
   const [view,setView] = useState<View>("Dashboard");
   const [candidateAllowed,setCandidateAllowed]=useState(false);
@@ -1081,9 +1244,10 @@ function Dashboard() {
           {view==="Calendar & reminders" && <CalendarOverview events={events} reminders={reminders} onRefresh={()=>setRefresh(n=>n+1)}/>}
           {view==="Reports" && <ReportsOverview register={register} accounts={accounts} documents={documents} onNavigate={setView} onSummary={downloadSummary} updated={updated}/>}
           {view==="Correspondence" && <Correspondence onNavigate={setView}/>}
+          {view==="Member Forms" && <MemberForms refresh={refresh}/>}
           {view==="Officer succession" && <OfficerSuccession register={register} refresh={refresh}/>}
           {view==="Candidate tracker" && (candidateAllowed?<CandidateTracker refresh={refresh}/>:<p role="status" className={panel}>Candidate access could not be verified. Refresh or return to the dashboard.</p>)}
-          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Officer succession"?<button key={item.label} onClick={()=>setView("Officer succession")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Officer succession</h3><p className="text-sm mt-2 text-slate-600">Prepare and save annual installation draft plans.</p></button>:item.label==="Candidate tracker"?<button key={item.label} onClick={()=>setView("Candidate tracker")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Candidate tracker</h3><p className="text-sm mt-2 text-slate-600">Private candidate register and follow-up actions.</p></button>:item.label==="Lodge correspondence"?<button key={item.label} onClick={()=>setView("Correspondence")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge correspondence</h3><p className="text-sm mt-2 text-slate-600">Prepare and review notices, reminders and letters.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
+          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Forms"?<button key={item.label} onClick={()=>setView("Member Forms")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Member Forms</h3><p className="text-sm mt-2 text-slate-600">Prepare and preview questionnaires and member forms.</p></button>:item.label==="Officer succession"?<button key={item.label} onClick={()=>setView("Officer succession")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Officer succession</h3><p className="text-sm mt-2 text-slate-600">Prepare and save annual installation draft plans.</p></button>:item.label==="Candidate tracker"?<button key={item.label} onClick={()=>setView("Candidate tracker")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Candidate tracker</h3><p className="text-sm mt-2 text-slate-600">Private candidate register and follow-up actions.</p></button>:item.label==="Lodge correspondence"?<button key={item.label} onClick={()=>setView("Correspondence")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge correspondence</h3><p className="text-sm mt-2 text-slate-600">Prepare and review notices, reminders and letters.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
           <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. The dining overview is live and read-only. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
         </div>
       </div>
