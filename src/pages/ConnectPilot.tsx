@@ -59,7 +59,7 @@ export function PilotLink() {
 }
 
 
-type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Correspondence" | "Tools";
+type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Correspondence" | "Candidate tracker" | "Tools";
 type RegisterMember = { id: string; full_name: string; masonic_rank: string | null; lodge_office: string | null; membership_status: string };
 type Counts = { total: number; groups: Record<string, number>; complete: boolean };
 type EventRow = { id: string; title: string; event_date: string; location: string | null };
@@ -67,7 +67,7 @@ type Events = { total: number; rows: EventRow[] };
 type Result<T> = { value?: T; error?: boolean };
 const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
 const ink = "#14213d";
-const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Correspondence", "Tools"] as const;
+const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Correspondence", "Candidate tracker", "Tools"] as const;
 
 function groupRows(values: (string | null)[], total: number): Counts {
   const groups: Record<string, number> = Object.create(null);
@@ -697,8 +697,171 @@ function Correspondence({onNavigate}:{onNavigate:(view:View)=>void}) {
   </>;
 }
 
+
+const candidateTypes=["Initiate","Joining member","Undecided"] as const;
+const candidateStages=["Enquiry","Application","Interview","Ballot","Awaiting initiation or joining","Initiated","Passed","Raised","Joined","Closed"] as const;
+const candidateDates=[
+  ["enquiry_date","Enquiry received"],["application_date","Application received"],
+  ["interview_date","Interview held"],["ballot_date","Ballot held"],
+  ["initiation_date","Initiation"],["passing_date","Passing"],["raising_date","Raising"],["joining_date","Joined Lodge"]
+] as const;
+type CandidateDateKey=typeof candidateDates[number][0];
+type CandidateType=typeof candidateTypes[number];
+type CandidateStage=typeof candidateStages[number];
+type CandidateFields={
+ full_name:string;candidate_type:CandidateType;stage:CandidateStage;proposer:string|null;seconder:string|null;
+ next_action:string|null;next_due:string|null;archived:boolean;
+} & Record<CandidateDateKey,string|null>;
+type CandidateRow=CandidateFields & {id:string;created_at:string;updated_at:string};
+type CandidateDraft=Omit<CandidateFields,"proposer"|"seconder"|"next_action"|"next_due"|CandidateDateKey> &
+ Record<"proposer"|"seconder"|"next_action"|"next_due"|CandidateDateKey,string>;
+type CandidateDatabase=Omit<Database,"public"> & {public:Omit<Database["public"],"Tables"> & {Tables:Database["public"]["Tables"] & {
+ rc_candidate_access:{Row:{user_id:string;office:"assistant_secretary"|"secretary";enabled:boolean;assigned_at:string};Insert:never;Update:never;Relationships:[]};
+ rc_pilot_candidates:{Row:CandidateRow;Insert:CandidateFields;Update:Partial<CandidateFields>;Relationships:[]};
+}}};
+const candidateClient=supabase as unknown as SupabaseClient<CandidateDatabase>;
+async function getCandidatePermission():Promise<boolean>{
+  const {data,error}=await candidateClient.from("rc_candidate_access").select("office,enabled").eq("enabled",true).maybeSingle();
+  if(error)throw Error("Candidate access unavailable");
+  return !!data&&(data.office==="assistant_secretary"||data.office==="secretary");
+}
+async function loadCandidates():Promise<CandidateRow[]>{
+ const {data,count,error}=await candidateClient.from("rc_pilot_candidates").select("*",{count:"exact"}).order("full_name").limit(1000);
+ if(error||count==null||count!==(data||[]).length)throw Error("Candidate register unavailable");
+ return data||[];
+}
+function emptyCandidate():CandidateDraft{
+ return {full_name:"",candidate_type:"Undecided",stage:"Enquiry",proposer:"",seconder:"",next_action:"",next_due:"",archived:false,
+ enquiry_date:"",application_date:"",interview_date:"",ballot_date:"",initiation_date:"",passing_date:"",raising_date:"",joining_date:""};
+}
+function editCandidate(row:CandidateRow):CandidateDraft{
+ return {...emptyCandidate(),full_name:row.full_name,candidate_type:row.candidate_type,stage:row.stage,proposer:row.proposer||"",seconder:row.seconder||"",
+ next_action:row.next_action||"",next_due:row.next_due||"",archived:row.archived,enquiry_date:row.enquiry_date||"",
+ application_date:row.application_date||"",interview_date:row.interview_date||"",ballot_date:row.ballot_date||"",initiation_date:row.initiation_date||"",
+ passing_date:row.passing_date||"",raising_date:row.raising_date||"",joining_date:row.joining_date||""};
+}
+function candidatePayload(draft:CandidateDraft):CandidateFields{
+ const d={...draft,full_name:draft.full_name.trim(),proposer:draft.proposer.trim()||null,seconder:draft.seconder.trim()||null,
+ next_action:draft.next_action.trim()||null,next_due:draft.next_due||null,
+ enquiry_date:draft.enquiry_date||null,application_date:draft.application_date||null,interview_date:draft.interview_date||null,
+ ballot_date:draft.ballot_date||null,initiation_date:draft.initiation_date||null,passing_date:draft.passing_date||null,raising_date:draft.raising_date||null,joining_date:draft.joining_date||null};
+ if(!d.full_name||d.full_name.length>120)throw Error("Enter a candidate name (up to 120 characters).");
+ if(!candidateTypes.includes(d.candidate_type)||!candidateStages.includes(d.stage))throw Error("Choose a valid type and stage.");
+ if((d.proposer?.length||0)>120||(d.seconder?.length||0)>120||(d.next_action?.length||0)>200)throw Error("Check the length of the names and next action.");
+ const values=[d.next_due,...candidateDates.map(([key])=>d[key])];
+ for(const date of values){
+   if(date&&(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date))throw Error("Check all entered dates.");
+ }
+ if((d.initiation_date&&d.passing_date&&d.passing_date<d.initiation_date)||(d.passing_date&&d.raising_date&&d.raising_date<d.passing_date)||(d.initiation_date&&d.raising_date&&d.raising_date<d.initiation_date))throw Error("Degree dates must be in chronological order.");
+ return d;
+}
+function candidateMatches(r:CandidateRow,query:string,filter:string,stage:string,today:string):boolean{
+ return (filter==="All"||(filter==="Archived"?r.archived:!r.archived))&&
+ (filter!=="Due"||(r.stage!=="Closed"&&!!r.next_due&&r.next_due<=today))&&
+ (stage==="All"||r.stage===stage)&&
+ [r.full_name,r.proposer,r.seconder,r.next_action,r.candidate_type].join(" ").toLowerCase().includes(query.trim().toLowerCase());
+}
+
+
+function CandidateTracker({refresh}:{refresh:number}){
+ const [data,setData]=useState<Result<CandidateRow[]>>({});
+ const [reload,setReload]=useState(0);
+ const [filter,setFilter]=useState("Current");
+ const [stage,setStage]=useState("All");
+ const [query,setQuery]=useState("");
+ const [draft,setDraft]=useState<CandidateDraft>(emptyCandidate);
+ const [edit,setEdit]=useState<CandidateRow|null>(null);
+ const [formOpen,setFormOpen]=useState(false);
+ const [busy,setBusy]=useState(false);
+ const [error,setError]=useState("");
+ const [notice,setNotice]=useState("");
+ useEffect(()=>{
+  let alive=true;setData({});
+  void getCandidatePermission().then(allowed=>{if(!allowed)throw Error("Permission unavailable");return loadCandidates();}).then(value=>{if(alive)setData({value});},()=>{if(alive)setData({error:true});});
+  return ()=>{alive=false;};
+ },[refresh,reload]);
+ const today=londonDay(),rows=data.value||[];
+ const visible=rows.filter(r=>candidateMatches(r,query,filter,stage,today));
+ const current=rows.filter(r=>!r.archived&&r.stage!=="Closed");
+ const due=current.filter(r=>r.next_due&&r.next_due<=today);
+ const count=(n:number)=>data.error?"Unavailable":data.value?n:"…";
+ const control="block w-full border border-slate-300 rounded-md px-3 py-2 mt-1 bg-white text-slate-900";
+ const button="rounded-md bg-slate-800 text-white px-4 py-2 text-sm font-semibold hover:bg-slate-700 disabled:opacity-40";
+ const setField=<K extends keyof CandidateDraft>(k:K,v:CandidateDraft[K])=>setDraft(prev=>({...prev,[k]:v}));
+ function start(row:CandidateRow|null){
+  setEdit(row);setDraft(row?editCandidate(row):emptyCandidate());setFormOpen(true);setNotice("");setError("");
+ }
+ function close(){setFormOpen(false);setEdit(null);setDraft(emptyCandidate());setError("");}
+ async function save(e:React.FormEvent){
+  e.preventDefault();if(busy||!data.value)return;
+  setNotice("");setError("");
+  let payload:CandidateFields;
+  try{payload=candidatePayload(draft);}catch(err){setError(err instanceof Error?err.message:"Check the candidate details.");return;}
+  setBusy(true);
+  try{
+   const result=edit?await candidateClient.from("rc_pilot_candidates").update(payload).eq("id",edit.id).eq("updated_at",edit.updated_at).select("id").single():
+    await candidateClient.from("rc_pilot_candidates").insert(payload).select("id").single();
+   if(result.error||!result.data)throw Error("Save failed");
+   close();setNotice(edit?"Candidate updated.":"Candidate added.");setReload(n=>n+1);
+  }catch{setError("Could not save. Your access may have changed or another officer may have edited this record. Refresh, review the latest record and retry.");}
+  finally{setBusy(false);}
+ }
+ async function archive(row:CandidateRow){
+  if(busy)return;setBusy(true);setError("");setNotice("");
+  try{
+   const result=await candidateClient.from("rc_pilot_candidates").update({archived:!row.archived}).eq("id",row.id).eq("updated_at",row.updated_at).select("id").single();
+   if(result.error||!result.data)throw Error("Update failed");
+   if(edit?.id===row.id)close();
+   setNotice(row.archived?"Candidate restored to current list.":"Candidate archived.");setReload(n=>n+1);
+  }catch{setError("Could not update this record. Refresh and check access before trying again.");}
+  finally{setBusy(false);}
+ }
+ return <>
+  <section className={panel}><div className="flex flex-wrap justify-between items-start gap-3"><div><h3 className="text-lg font-semibold text-slate-900">Private candidate register</h3><p className="mt-1 text-sm text-slate-600">Record enquiries, applications, interviews, ballot milestones, joining and degree progression. Access is restricted to separately authorised Lodge secretarial officers.</p></div><button className="rounded-md bg-amber-200 px-4 py-3 text-sm font-semibold text-slate-900 hover:bg-amber-300 disabled:opacity-40" disabled={!data.value||busy||formOpen} onClick={()=>start(null)}>Add candidate</button></div><p className="mt-3 text-xs text-slate-500">Record only necessary administrative details. Do not enter ballot votes, reasons for decisions, sensitive personal information or confidential interview notes. This tracker does not make membership decisions or send reminders.</p></section>
+  {data.error?<p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900">Candidate data could not be loaded. Check your access and refresh.</p>:<>
+   <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-3">
+    <Metric label="Open candidates" value={count(current.length)} hint="Not closed or archived"/>
+    <Metric label="Enquiries" value={count(current.filter(r=>r.stage==="Enquiry").length)} hint="Open enquiries"/>
+    <Metric label="Actions due" value={count(due.length)} hint="Open records due today or overdue"/>
+    <Metric label="Archived records" value={count(rows.filter(r=>r.archived).length)} hint="Retained, not deleted"/>
+   </div>
+   {formOpen&&<section className={panel}><div className="flex flex-wrap items-center justify-between gap-3"><h3 className="text-lg font-semibold text-slate-900">{edit?"Edit candidate":"New candidate"}</h3><button disabled={busy} className="text-sm text-slate-800 underline" onClick={close}>Cancel</button></div>
+    <form className="mt-4 grid gap-4" onSubmit={save}>
+     <fieldset disabled={busy} className="grid gap-4">
+      <div className="grid sm:grid-cols-2 gap-3">
+       <label className="text-sm font-medium text-slate-800">Candidate name<input required maxLength={120} className={control} value={draft.full_name} onChange={e=>setField("full_name",e.target.value)}/></label>
+       <label className="text-sm font-medium text-slate-800">Candidate type<select className={control} value={draft.candidate_type} onChange={e=>setField("candidate_type",e.target.value as CandidateType)}>{candidateTypes.map(v=><option key={v}>{v}</option>)}</select></label>
+       <label className="text-sm font-medium text-slate-800">Current stage<select className={control} value={draft.stage} onChange={e=>setField("stage",e.target.value as CandidateStage)}>{candidateStages.map(v=><option key={v}>{v}</option>)}</select></label>
+       <label className="text-sm font-medium text-slate-800">Proposer (optional)<input className={control} maxLength={120} value={draft.proposer} onChange={e=>setField("proposer",e.target.value)}/></label>
+       <label className="text-sm font-medium text-slate-800">Seconder (optional)<input className={control} maxLength={120} value={draft.seconder} onChange={e=>setField("seconder",e.target.value)}/></label>
+      </div>
+      <details className="rounded-lg border border-slate-200 p-4"><summary className="cursor-pointer font-semibold text-sm text-slate-900">Milestone dates (optional)</summary><p className="mt-2 text-xs text-slate-500">Enter only confirmed dates. Leave unknown dates empty. Planned work belongs in the next action and due date.</p><div className="mt-3 grid sm:grid-cols-2 xl:grid-cols-4 gap-3">{candidateDates.map(([key,label])=><label key={key} className="text-sm font-medium text-slate-800">{label}<input type="date" className={control} value={draft[key]} onChange={e=>setField(key,e.target.value)}/></label>)}</div></details>
+      <div className="grid sm:grid-cols-[2fr_1fr] gap-3"><label className="text-sm font-medium text-slate-800">Next action (optional)<input maxLength={200} className={control} placeholder="e.g. Confirm application received" value={draft.next_action} onChange={e=>setField("next_action",e.target.value)}/></label><label className="text-sm font-medium text-slate-800">Due date (optional)<input type="date" className={control} value={draft.next_due} onChange={e=>setField("next_due",e.target.value)}/></label></div>
+     </fieldset>
+     <div className="flex flex-wrap gap-2"><button type="submit" className={button} disabled={busy||!data.value}>{busy?"Saving…":edit?"Save changes":"Save candidate"}</button><button type="button" disabled={busy} onClick={close} className="rounded-md border px-4 py-2 text-sm text-slate-800">Cancel</button></div>
+    </form>
+   </section>}
+   {error&&<p role="alert" className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{error}</p>}
+   {notice&&<p role="status" className="rounded-md border border-green-200 bg-green-50 p-3 text-sm text-green-900">{notice}</p>}
+   <section className={panel}><h3 className="text-lg font-semibold text-slate-900">Candidates</h3>
+    <div className="mt-4 grid sm:grid-cols-3 gap-3">
+     <label className="text-sm font-medium text-slate-800">Search<input className={control} placeholder="Name, proposer or action" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+     <label className="text-sm font-medium text-slate-800">Show<select className={control} value={filter} onChange={e=>setFilter(e.target.value)}>{["Current","Due","Archived","All"].map(v=><option key={v}>{v}</option>)}</select></label>
+     <label className="text-sm font-medium text-slate-800">Stage<select className={control} value={stage} onChange={e=>setStage(e.target.value)}>{["All",...candidateStages].map(v=><option key={v}>{v}</option>)}</select></label>
+    </div>
+    {!data.value?<p role="status" className="mt-4 text-sm text-slate-600">Loading candidate records…</p>:<>
+     <p role="status" className="mt-4 text-sm text-slate-600">{visible.length} of {rows.length} saved records</p>
+     {!visible.length?<p className="mt-3 text-sm text-slate-600">{rows.length?"No matching candidate records.":"No candidates added yet. Use Add candidate to begin."}</p>:<div className="overflow-x-auto mt-3"><table className="w-full text-sm text-left"><thead className="bg-slate-100 text-slate-900"><tr>{["Candidate","Stage","Proposer / seconder","Next action","Due","Actions"].map(v=><th key={v} scope="col" className="px-3 py-3">{v}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 text-slate-800">{visible.map(r=><tr key={r.id}><th scope="row" className="px-3 py-3"><span className="font-semibold">{r.full_name}</span><span className="block text-xs font-normal text-slate-500">{r.candidate_type}{r.archived?" · Archived":""}</span></th><td className="px-3 py-3"><span className="inline-block rounded-full bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-800">{r.stage}</span></td><td className="px-3 py-3">{r.proposer||"—"}<br/>{r.seconder||"—"}</td><td className="px-3 py-3">{r.next_action||"—"}</td><td className="px-3 py-3">{r.next_due?dateLabel(r.next_due):"—"}{r.next_due&&r.next_due<today&&!r.archived&&r.stage!=="Closed"&&<span className="block text-xs font-semibold text-amber-900">Overdue</span>}</td><td className="px-3 py-3"><div className="flex flex-wrap gap-2"><button disabled={busy||formOpen} className="rounded-md border px-3 py-2 text-sm text-slate-800 disabled:opacity-40" onClick={()=>start(r)}>Edit</button><button disabled={busy||formOpen} className="rounded-md border px-3 py-2 text-sm text-slate-800 disabled:opacity-40" onClick={()=>void archive(r)}>{r.archived?"Restore":"Archive"}</button></div></td></tr>)}</tbody></table></div>}
+     <p className="mt-4 text-xs text-slate-500">Archive removes a record from the current list but does not delete it. Records are kept separately from existing members and website accounts. Candidate administration and retention remain subject to Lodge officer review.</p>
+    </>}
+   </section>
+  </>}
+ </>;
+}
+
 function Dashboard() {
   const [view,setView] = useState<View>("Dashboard");
+  const [candidateAllowed,setCandidateAllowed]=useState(false);
   const [register,setRegister] = useState<Result<RegisterMember[]>>({});
   const [accounts,setAccounts] = useState<Result<Counts>>({});
   const [documents,setDocuments] = useState<Result<Counts>>({});
@@ -710,6 +873,7 @@ function Dashboard() {
   useEffect(() => {
     let active = true;
     setRegister({}); setAccounts({}); setDocuments({}); setEvents({}); setReminders({}); setUpdated(null);
+    setCandidateAllowed(false);
     const load = async () => {
       await Promise.all([
         membershipRegister().then(value => { if(active) setRegister({value}); }, () => { if(active) setRegister({error:true}); }),
@@ -717,13 +881,16 @@ function Dashboard() {
         documentStats().then(value => { if(active) setDocuments({value}); }, () => { if(active) setDocuments({error:true}); }),
         upcomingEvents().then(value => { if(active) setEvents({value}); }, () => { if(active) setEvents({error:true}); }),
         loadReminders().then(value => {if(active) setReminders({value});}, () => {if(active) setReminders({error:true});}),
+        getCandidatePermission().then(value=>{if(active)setCandidateAllowed(value);},()=>{if(active)setCandidateAllowed(false);}),
       ]);
       if (active) setUpdated(new Intl.DateTimeFormat("en-GB", { hour:"2-digit",minute:"2-digit",timeZone:"Europe/London" }).format(new Date()));
     };
     void load();
-    return () => { active = false; };
+    const checkCandidate=()=>{void getCandidatePermission().then(value=>{if(active)setCandidateAllowed(value);},()=>{if(active)setCandidateAllowed(false);});};
+    const candidateTimer=window.setInterval(checkCandidate,45000);
+    return () => { active = false; window.clearInterval(candidateTimer); };
   }, [refresh]);
-  const selectedTools = tools.filter(t => (t.label+" "+t.description).toLowerCase().includes(search.trim().toLowerCase()));
+  const selectedTools = tools.filter(t => (t.label!=="Candidate tracker"||candidateAllowed)&&(t.label+" "+t.description).toLowerCase().includes(search.trim().toLowerCase()));
   const hasError = register.error || accounts.error || documents.error || events.error;
   const activeRows = register.value?.filter(r=>r.membership_status==="Active");
   function downloadSummary() {
@@ -741,7 +908,7 @@ function Dashboard() {
       </header>
       <div className="mt-5 grid lg:grid-cols-[210px_minmax(0,1fr)] gap-5 items-start">
         <aside className={panel + " !p-3"}>
-          <nav aria-label="Radlett Connect navigation" className="flex lg:flex-col flex-wrap gap-1">{headings.map(name => <button key={name} aria-current={view===name?"page":undefined} onClick={()=>setView(name)} className={"rounded-md text-left px-4 py-3 text-sm font-medium "+(view===name?"text-white bg-slate-800":"text-slate-700 hover:bg-slate-100")}>{name}</button>)}
+          <nav aria-label="Radlett Connect navigation" className="flex lg:flex-col flex-wrap gap-1">{headings.filter(name=>name!=="Candidate tracker"||candidateAllowed).map(name => <button key={name} aria-current={view===name?"page":undefined} onClick={()=>setView(name)} className={"rounded-md text-left px-4 py-3 text-sm font-medium "+(view===name?"text-white bg-slate-800":"text-slate-700 hover:bg-slate-100")}>{name}</button>)}
             <Link className="rounded-md px-4 py-3 text-sm hover:bg-slate-100" to="/members/directory">Member directory</Link>
             <Link className="rounded-md px-4 py-3 text-sm hover:bg-slate-100" to="/events">Events</Link>
             <Link className="rounded-md px-4 py-3 text-sm hover:bg-slate-100" to="/members">Documents</Link>
@@ -769,7 +936,8 @@ function Dashboard() {
           {view==="Calendar & reminders" && <CalendarOverview events={events} reminders={reminders} onRefresh={()=>setRefresh(n=>n+1)}/>}
           {view==="Reports" && <ReportsOverview register={register} accounts={accounts} documents={documents} onNavigate={setView} onSummary={downloadSummary} updated={updated}/>}
           {view==="Correspondence" && <Correspondence onNavigate={setView}/>}
-          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Lodge correspondence"?<button key={item.label} onClick={()=>setView("Correspondence")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge correspondence</h3><p className="text-sm mt-2 text-slate-600">Prepare and review notices, reminders and letters.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
+          {view==="Candidate tracker" && (candidateAllowed?<CandidateTracker refresh={refresh}/>:<p role="status" className={panel}>Candidate access could not be verified. Refresh or return to the dashboard.</p>)}
+          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Candidate tracker"?<button key={item.label} onClick={()=>setView("Candidate tracker")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Candidate tracker</h3><p className="text-sm mt-2 text-slate-600">Private candidate register and follow-up actions.</p></button>:item.label==="Lodge correspondence"?<button key={item.label} onClick={()=>setView("Correspondence")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge correspondence</h3><p className="text-sm mt-2 text-slate-600">Prepare and review notices, reminders and letters.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
           <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. The dining overview is live and read-only. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
         </div>
       </div>
