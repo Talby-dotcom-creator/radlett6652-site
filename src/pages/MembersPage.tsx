@@ -1,5 +1,5 @@
 // src/pages/MembersPage.tsx
-import { PilotLink } from "./ConnectPilot";
+import { PilotLink, MemberFormsInbox } from "./ConnectPilot";
 import React, { useState, useEffect, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
@@ -417,6 +417,7 @@ const MembersPage: React.FC = () => {
         )}
 
         {isAdmin && !needsPasswordReset && <PilotLink />}
+        <MemberFormsInbox />
         <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
           {/* Sidebar: Document Categories */}
           <div className="lg:col-span-1">
