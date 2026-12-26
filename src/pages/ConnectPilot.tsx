@@ -59,7 +59,7 @@ export function PilotLink() {
 }
 
 
-type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Tools";
+type View = "Dashboard" | "Membership" | "Dining" | "Lodge of Instruction" | "Calendar & reminders" | "Reports" | "Correspondence" | "Tools";
 type RegisterMember = { id: string; full_name: string; masonic_rank: string | null; lodge_office: string | null; membership_status: string };
 type Counts = { total: number; groups: Record<string, number>; complete: boolean };
 type EventRow = { id: string; title: string; event_date: string; location: string | null };
@@ -67,7 +67,7 @@ type Events = { total: number; rows: EventRow[] };
 type Result<T> = { value?: T; error?: boolean };
 const panel = "rounded-xl border border-slate-200 bg-white p-5 shadow-sm";
 const ink = "#14213d";
-const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Tools"] as const;
+const headings = ["Dashboard", "Membership", "Dining", "Lodge of Instruction", "Calendar & reminders", "Reports", "Correspondence", "Tools"] as const;
 
 function groupRows(values: (string | null)[], total: number): Counts {
   const groups: Record<string, number> = Object.create(null);
@@ -133,7 +133,8 @@ const tools: Tool[] = [
   { label: "Lodge membership register", description: "Membership history, ranks, offices and status." },
   { label: "Treasurer", description: "Subscriptions, cashbook and financial reports." },
   { label: "Lodge of Instruction", description: "Private attendance summary from your local minutes backup." },
-  { label: "Correspondence & forms", description: "Email groups, questionnaires and document templates." },
+  { label: "Lodge correspondence", description: "Prepare and review Lodge notices, reminders and letters." },
+  { label: "Forms", description: "Questionnaires and member detail updates." },
   { label: "Candidate tracker", description: "Track enquiries and candidate progression." },
   { label: "Officer succession", description: "Manage appointments and handover." },
 ];
@@ -543,6 +544,159 @@ function ReportsOverview({register,accounts,documents,onNavigate,onSummary,updat
   </>;
 }
 
+
+type DraftChannel="Email"|"WhatsApp"|"Letter";
+type DraftField={key:string;label:string;placeholder?:string;kind?:"date"|"time"|"textarea";optional?:boolean};
+type DraftTemplate={id:string;label:string;fields:DraftField[];subject:string;formal:string;brief:string};
+const meetingFields:DraftField[]=[
+  {key:"meeting",label:"Meeting or event",placeholder:"e.g. Regular Lodge meeting"},
+  {key:"date",label:"Date",kind:"date"},
+  {key:"time",label:"Time",kind:"time"},
+  {key:"venue",label:"Venue",placeholder:"Enter confirmed venue"},
+  {key:"reply",label:"Reply method or contact",placeholder:"How should brethren reply?"},
+  {key:"deadline",label:"Reply deadline",kind:"date"},
+  {key:"details",label:"Additional details",kind:"textarea",optional:true},
+];
+const diningFields:DraftField[]=[
+  {key:"meeting",label:"Meeting or event",placeholder:"e.g. Festive board"},
+  {key:"date",label:"Date",kind:"date"},
+  {key:"venue",label:"Venue",placeholder:"Enter confirmed venue"},
+  {key:"cost",label:"Dining charge",placeholder:"Confirmed charge per diner (if applicable)"},
+  {key:"reply",label:"Reply method or contact",placeholder:"Enter the reply link or instructions"},
+  {key:"deadline",label:"Closing date",kind:"date"},
+  {key:"details",label:"Menu, dietary or cancellation details",kind:"textarea",optional:true},
+];
+const correspondenceTemplates:DraftTemplate[]=[
+  {id:"meeting",label:"Lodge meeting reminder",fields:meetingFields,
+   subject:"Reminder: {meeting} – {date}",
+   formal:"Dear Brethren,\n\nA reminder that our {meeting} will take place on {date} at {time}, at {venue}.\n\nPlease confirm whether you will attend (or send your apologies) by {deadline}, using {reply}.\n\n{details}",
+   brief:"Brethren, a quick reminder: {meeting}, {date}, {time}, at {venue}.\n\nPlease confirm attendance or apologies via {reply} by {deadline}.\n\n{details}"},
+  {id:"dining",label:"Festive board / dining reminder",fields:diningFields,
+   subject:"Dining arrangements: {meeting} – {date}",
+   formal:"Dear Brethren,\n\nI am writing to confirm the dining arrangements for {meeting} on {date} at {venue}.\n\nDining charge: {cost}.\n\nPlease confirm whether you will attend the meeting and whether you will dine. Include any guests, menu selections where required, and dietary requirements. For guests, please specify who is responsible for payment.\n\nPlease reply using {reply} by {deadline}.\n\n{details}",
+   brief:"Brethren, dining reminder for {meeting} on {date} at {venue}.\n\nDining: {cost}. Please confirm attendance and whether you are dining, including guests, menu choices where required, payment responsibility and dietary requirements.\n\nReply via {reply} by {deadline}.\n\n{details}"},
+  {id:"loi",label:"Lodge of Instruction notice",fields:meetingFields,
+   subject:"LOI: {meeting} – {date}",
+   formal:"Dear Brethren,\n\nOur next {meeting} will take place on {date} at {time}, at {venue}.\n\nPlease let me know your availability by {deadline}, using {reply}.\n\n{details}",
+   brief:"Brethren, a reminder of {meeting} on {date} at {time}, at {venue}.\n\nPlease confirm availability via {reply} by {deadline}.\n\n{details}"},
+  {id:"committee",label:"Committee / GPC notice",fields:meetingFields,
+   subject:"Committee notice: {meeting} – {date}",
+   formal:"Dear Brethren,\n\nPlease note that {meeting} is scheduled for {date} at {time}, at {venue}.\n\nPlease confirm your availability by {deadline}, using {reply}.\n\n{details}",
+   brief:"Brethren, {meeting} is scheduled for {date} at {time}, at {venue}.\n\nPlease confirm availability via {reply} by {deadline}.\n\n{details}"},
+  {id:"request",label:"Formal correspondence / request",fields:[
+   {key:"greeting",label:"Greeting",placeholder:"e.g. Dear Sir and Brother"},
+   {key:"topic",label:"Subject",placeholder:"Enter the matter being raised"},
+   {key:"details",label:"Request or message",kind:"textarea"},
+   {key:"reply",label:"Requested action / response",kind:"textarea",optional:true}],
+   subject:"{topic}",formal:"{greeting},\n\n{details}\n\n{reply}",brief:"{greeting},\n\n{details}\n\n{reply}"},
+  {id:"blank",label:"Blank message",fields:[
+   {key:"topic",label:"Subject",optional:true},
+   {key:"greeting",label:"Greeting",optional:true},
+   {key:"details",label:"Message",kind:"textarea"}],
+   subject:"{topic}",formal:"{greeting}\n\n{details}",brief:"{greeting}\n\n{details}"}
+];
+function draftDate(raw:string):string {
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(raw))return "";
+  const d=new Date(raw+"T12:00:00Z");
+  if(!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==raw)return "";
+  return new Intl.DateTimeFormat("en-GB",{weekday:"long",day:"numeric",month:"long",year:"numeric",timeZone:"Europe/London"}).format(d);
+}
+function draftTime(raw:string):string {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(raw)?raw:"";
+}
+function composeDraft(template:DraftTemplate,channel:DraftChannel,values:Record<string,string>,sender:string,office:string):{subject:string;body:string} {
+  function substitute(pattern:string):string {
+    return pattern.replace(/\{([a-z]+)\}/g,(_,key:string)=>{
+      const field=template.fields.find(f=>f.key===key);
+      if(!field)return "[Missing information]";
+      const raw=(values[key]||"").trim();
+      const value=field.kind==="date"?draftDate(raw):field.kind==="time"?draftTime(raw):raw;
+      return value||(field.optional?"":"["+field.label+"]");
+    }).replace(/\n{3,}/g,"\n\n").trim();
+  }
+  const subject=channel==="WhatsApp"?"":substitute(template.subject);
+  const main=substitute(channel==="WhatsApp"?template.brief:template.formal);
+  const signature=[sender.trim()||"[Your name]",office.trim()].filter(Boolean).join("\n");
+  const close=channel==="WhatsApp"?"Many thanks":template.id==="request"||channel==="Letter"?"Yours faithfully and fraternally":"Many thanks";
+  return {subject,body:main+"\n\n"+close+",\n"+signature};
+}
+function draftPlaceholders(subject:string,body:string):string[] {
+  return [...new Set((subject+"\n"+body).match(/\[[^\[\]\n]+\]/g)||[])];
+}
+
+
+function Correspondence({onNavigate}:{onNavigate:(view:View)=>void}) {
+  const [templateId,setTemplateId]=useState("meeting");
+  const [channel,setChannel]=useState<DraftChannel>("Email");
+  const [values,setValues]=useState<Record<string,string>>({});
+  const [sender,setSender]=useState("");
+  const [office,setOffice]=useState("");
+  const [subject,setSubject]=useState("");
+  const [body,setBody]=useState("");
+  const [generated,setGenerated]=useState(false);
+  const [editedSettings,setEditedSettings]=useState(false);
+  const [notice,setNotice]=useState("");
+  const [reviewed,setReviewed]=useState(false);
+  const template=correspondenceTemplates.find(t=>t.id===templateId)||correspondenceTemplates[0];
+  const missing=draftPlaceholders(subject,body);
+  const invalidDeadline=!!draftDate(values.date||"")&&!!draftDate(values.deadline||"")&&values.deadline>values.date;
+  const canCopy=generated&&reviewed&&!editedSettings&&!!body.trim()&&(channel==="WhatsApp"||!!subject.trim())&&missing.length===0;
+  const input="block w-full rounded-md border border-slate-300 bg-white text-slate-900 px-3 py-2 mt-1";
+  const button="rounded-md bg-slate-800 text-white px-4 py-2 text-sm font-semibold hover:bg-slate-700 disabled:opacity-40";
+  function changeSettings(){setEditedSettings(generated);setReviewed(false);setNotice("");}
+  function generate(){
+    if(invalidDeadline)return;
+    const next=composeDraft(template,channel,values,sender,office);
+    setSubject(next.subject);setBody(next.body);setGenerated(true);setEditedSettings(false);setReviewed(false);setNotice("");
+  }
+  function changeDraft(){setReviewed(false);setNotice("");}
+  function clear(){setValues({});setSender("");setOffice("");setSubject("");setBody("");setGenerated(false);setEditedSettings(false);setReviewed(false);setNotice("");}
+  async function copy(text:string,label:string){
+    if(!canCopy)return;
+    try{if(!navigator.clipboard?.writeText)throw Error("Clipboard unavailable");await navigator.clipboard.writeText(text);setNotice(label+" copied.");}
+    catch{setNotice("Clipboard unavailable. Select the draft text and copy it manually.");}
+  }
+  function download(){
+    if(!canCopy)return;
+    const content=(channel!=="WhatsApp"?"Subject: "+subject+"\n\n":"")+body+"\n";
+    const url=URL.createObjectURL(new Blob([content],{type:"text/plain;charset=utf-8"}));
+    const link=document.createElement("a");link.href=url;link.download="radlett-correspondence-draft.txt";link.click();window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+    setNotice("Draft downloaded.");
+  }
+  return <>
+    <section className={panel}><div className="flex flex-wrap justify-between gap-3 items-start"><div><h3 className="text-lg font-semibold text-slate-900">Prepare Lodge correspondence</h3><p className="mt-1 text-sm text-slate-600">Draft a message for Radlett Lodge No. 6652 or the Lodge of Instruction. Review it here before copying it to your preferred email or messaging app.</p></div><button className="rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-800" onClick={()=>onNavigate("Reports")}>Open membership reports</button></div>
+    <p className="mt-3 text-xs text-slate-500">This tool does not send messages, attach files, access contacts or store drafts. Leaving this page clears the draft. Use your existing recipient list and verify addresses separately.</p></section>
+    <div className="grid xl:grid-cols-2 gap-4 items-start">
+      <section className={panel}><h3 className="text-lg font-semibold text-slate-900">Message details</h3>
+        <div className="grid sm:grid-cols-2 gap-3 mt-4">
+          <label className="text-sm font-medium text-slate-800">Template<select className={input} value={templateId} onChange={e=>{setTemplateId(e.target.value);setValues({});changeSettings();}}>{correspondenceTemplates.map(t=><option key={t.id} value={t.id}>{t.label}</option>)}</select></label>
+          <label className="text-sm font-medium text-slate-800">Format<select className={input} value={channel} onChange={e=>{setChannel(e.target.value as DraftChannel);changeSettings();}}>{["Email","WhatsApp","Letter"].map(x=><option key={x}>{x}</option>)}</select></label>
+        </div>
+        <div className="mt-4 grid gap-3">{template.fields.map(f=><label key={f.key} className="text-sm font-medium text-slate-800">{f.label}{f.optional?" (optional)":" "}{f.kind==="textarea"?<textarea rows={3} className={input} value={values[f.key]||""} placeholder={f.placeholder} onChange={e=>{const value=e.target.value;setValues(prev=>({...prev,[f.key]:value}));changeSettings();}}/>:<input className={input} type={f.kind||"text"} value={values[f.key]||""} placeholder={f.placeholder} onChange={e=>{const value=e.target.value;setValues(prev=>({...prev,[f.key]:value}));changeSettings();}}/>}</label>)}</div>
+        <div className="grid sm:grid-cols-2 gap-3 mt-4">
+          <label className="text-sm font-medium text-slate-800">Your name<input className={input} value={sender} placeholder="Name for signature" onChange={e=>{setSender(e.target.value);changeSettings();}}/></label>
+          <label className="text-sm font-medium text-slate-800">Office (optional)<input className={input} value={office} placeholder="e.g. Assistant Secretary" onChange={e=>{setOffice(e.target.value);changeSettings();}}/></label>
+        </div>
+        {invalidDeadline&&<p role="alert" className="mt-3 text-sm text-amber-900">The reply deadline is after the meeting date. Please check the dates.</p>}
+        <div className="flex flex-wrap gap-2 mt-5"><button disabled={invalidDeadline} className="rounded-md bg-amber-200 px-4 py-3 text-sm font-semibold text-slate-900 hover:bg-amber-300 disabled:opacity-40" onClick={generate}>{generated?"Regenerate draft":"Generate draft"}</button><button className="rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-800" onClick={clear}>Clear draft</button></div>
+        {generated&&<p className="text-xs text-slate-500 mt-2">Regenerating replaces your edited draft.</p>}
+      </section>
+      <section className={panel}><h3 className="text-lg font-semibold text-slate-900">Review and edit</h3>
+        {!generated?<p className="mt-4 text-sm text-slate-600">Complete the details and generate your draft to preview it here.</p>:<>
+          {editedSettings&&<p role="status" className="mt-3 rounded-md bg-amber-50 border border-amber-200 p-3 text-sm text-amber-900">Message details have changed. Regenerate the draft before copying or downloading.</p>}
+          {channel!=="WhatsApp"&&<label className="block mt-4 text-sm font-medium text-slate-800">Subject<input className={input} value={subject} onChange={e=>{setSubject(e.target.value);changeDraft();}}/></label>}
+          <label className="block mt-4 text-sm font-medium text-slate-800">Message<textarea rows={14} className={input+" resize-y leading-relaxed"} value={body} onChange={e=>{setBody(e.target.value);changeDraft();}}/></label>
+          {missing.length>0&&<p role="status" className="mt-3 text-sm text-amber-900">Complete or remove the remaining placeholders: {missing.join(", ")}.</p>}
+          <label className="mt-4 flex items-start gap-2 text-sm text-slate-800"><input className="mt-1" type="checkbox" checked={reviewed} disabled={editedSettings} onChange={e=>setReviewed(e.target.checked)}/><span>I have reviewed the dates, facts, reply instructions and signature. I will check the recipients and any attachments before sending.</span></label>
+          <div className="mt-4 flex flex-wrap gap-2">{channel!=="WhatsApp"&&<button className={button} disabled={!canCopy} onClick={()=>void copy(subject,"Subject")}>Copy subject</button>}<button className={button} disabled={!canCopy} onClick={()=>void copy(body,"Message")}>Copy message</button><button className={button} disabled={!canCopy} onClick={download}>Download draft</button></div>
+          {notice&&<p role="status" className="mt-3 text-sm text-slate-800">{notice}</p>}
+          <p className="mt-3 text-xs text-slate-500">No message will be sent from Radlett Connect. Use the copied text or downloaded draft in your usual email or messaging app.</p>
+        </>}
+      </section>
+    </div>
+  </>;
+}
+
 function Dashboard() {
   const [view,setView] = useState<View>("Dashboard");
   const [register,setRegister] = useState<Result<RegisterMember[]>>({});
@@ -614,7 +768,8 @@ function Dashboard() {
           {view==="Lodge of Instruction" && <LoiOverview/>}
           {view==="Calendar & reminders" && <CalendarOverview events={events} reminders={reminders} onRefresh={()=>setRefresh(n=>n+1)}/>}
           {view==="Reports" && <ReportsOverview register={register} accounts={accounts} documents={documents} onNavigate={setView} onSummary={downloadSummary} updated={updated}/>}
-          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
+          {view==="Correspondence" && <Correspondence onNavigate={setView}/>}
+          {view==="Tools" && <section className={panel}><label className="block text-sm font-medium mb-2" htmlFor="tool-search">Find a tool</label><input id="tool-search" className="w-full border rounded-md px-3 py-2 mb-5" placeholder="Search tools…" value={search} onChange={e=>setSearch(e.target.value)}/><div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{selectedTools.map(item=>item.label==="Table plan & dining"?<button key={item.label} onClick={()=>setView("Dining")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold">Table plan & dining</h3><p className="text-sm mt-2 text-slate-600">Live event and seating overview.</p></button>:item.label==="Lodge of Instruction"?<button key={item.label} onClick={()=>setView("Lodge of Instruction")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge of Instruction</h3><p className="text-sm mt-2 text-slate-600">Private local backup summary.</p></button>:item.label==="Lodge correspondence"?<button key={item.label} onClick={()=>setView("Correspondence")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge correspondence</h3><p className="text-sm mt-2 text-slate-600">Prepare and review notices, reminders and letters.</p></button>:item.label==="Lodge membership register"?<button key={item.label} onClick={()=>setView("Membership")} className="text-left rounded-lg border border-slate-200 p-4 bg-white hover:border-amber-500 min-h-[112px]"><h3 className="font-semibold text-slate-900">Lodge membership register</h3><p className="text-sm mt-2 text-slate-600">Search members, ranks, offices and membership status.</p></button>:<ToolCard key={item.label} item={item}/>)}</div>{!selectedTools.length && <p>No matching tools.</p>}</section>}
           <p className="text-xs text-slate-500">Test deployment. Website records are read-only on this dashboard. The dining overview is live and read-only. Existing tools retain their own access controls. <a href="https://radlett-connect-preview.paultalbotfastmail-co-uk.chatgpt.site/" target="_blank" rel="noopener noreferrer" className="underline">Original design preview</a></p>
         </div>
       </div>
